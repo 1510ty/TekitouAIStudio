@@ -1,5 +1,8 @@
 package com.mc1510ty.TekitouAIStudio;
 
+import com.mc1510ty.TekitouAIStudio.CustomScalarLSTM.CustomScalarLSTM;
+import com.mc1510ty.TekitouAIStudio.CustomScalarLSTM.ScalarBPELanguageModel;
+import com.mc1510ty.TekitouAIStudio.CustomScalarLSTM.ScalarLanguageModel;
 import com.mc1510ty.TekitouAIStudio.transformer.ModelConfig;
 import com.mc1510ty.TekitouAIStudio.transformer.Transformer;
 
@@ -12,6 +15,7 @@ public class Main {
     private Transformer transformer;
 
     public void start(String[] args) throws IOException {
+        testModel();
 
         scanner = new Scanner(System.in, System.getProperty("stdin.encoding"));
         getvaluesystemin = new getValueSystemIn(scanner);
@@ -32,6 +36,9 @@ public class Main {
 
     }
 
+    private void testModel() {
+        ScalarBPELanguageModel.runSelfTest();
+    }
     private void printStartMessage() {
         IO.println("======================");
         IO.println(" TekitouAIStudio");
