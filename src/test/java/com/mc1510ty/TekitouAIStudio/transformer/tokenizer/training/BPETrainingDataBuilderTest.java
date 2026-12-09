@@ -74,8 +74,9 @@ class BPETrainingDataBuilderTest {
         );
     }
 
+
     @Test
-    void separatesSequencesWhenLossChanges() {
+    void ignoresLossChangesWhenBuildingSequences() {
         var builder = createBuilder();
 
         List<int[]> result = builder.buildFromRecords(
@@ -92,11 +93,11 @@ class BPETrainingDataBuilderTest {
                 )
         );
 
-        assertEquals(3, result.size());
-
-        assertArrayEquals(new int[]{65}, result.get(0));
-        assertArrayEquals(new int[]{66, 67}, result.get(1));
-        assertArrayEquals(new int[]{68}, result.get(2));
+        assertEquals(1, result.size());
+        assertArrayEquals(
+                new int[]{65, 66, 67, 68},
+                result.getFirst()
+        );
     }
 
     @Test
@@ -158,8 +159,9 @@ class BPETrainingDataBuilderTest {
         );
     }
 
+
     @Test
-    void inheritsConversationLossFromTurn() {
+    void ignoresConversationLossAndPreservesEventBoundaries() {
         var builder = createBuilder();
 
         TrainingData.Conversation conversation =
@@ -191,11 +193,10 @@ class BPETrainingDataBuilderTest {
                 List.of(conversation)
         );
 
-        assertEquals(3, result.size());
+        assertEquals(2, result.size());
 
-        assertArrayEquals(new int[]{65}, result.get(0));
-        assertArrayEquals(new int[]{66}, result.get(1));
-        assertArrayEquals(new int[]{67}, result.get(2));
+        assertArrayEquals(new int[]{65, 66}, result.get(0));
+        assertArrayEquals(new int[]{67}, result.get(1));
     }
 
     @Test
@@ -349,23 +350,12 @@ class BPETrainingDataBuilderTest {
 
     @Test
     void rejectsNullTextValue() {
-        var builder = createBuilder();
-
         assertThrows(
-                IllegalArgumentException.class,
-                () -> builder.buildFromRecords(
-                        List.of(
-                                new TrainingData.Document(
-                                        true,
-                                        List.of(
-                                                new TrainingData.Content(
-                                                        "text",
-                                                        null,
-                                                        null
-                                                )
-                                        )
-                                )
-                        )
+                NullPointerException.class,
+                () -> new TrainingData.Content(
+                        "text",
+                        null,
+                        null
                 )
         );
     }
@@ -380,5 +370,58 @@ class BPETrainingDataBuilderTest {
                         java.util.Arrays.asList((TrainingData) null)
                 )
         );
+    }
+
+    @Test
+    void supportsNestedDraftContent() {
+        var builder = createBuilder();
+
+        TrainingData.Content draft =
+                new TrainingData.Content(
+                        "draft",
+                        null,
+                        null,
+                        List.of(
+                                text("B", null),
+                                text("C", null)
+                        )
+                );
+
+        List<int[]> result = builder.buildFromRecords(
+                List.of(
+                        new TrainingData.Conversation(
+                                List.of(
+                                        new TrainingData.Turn(
+                                                "assistant",
+                                                true,
+                                                List.of(
+                                                        new TrainingData.Event(
+                                                                "message",
+                                                                null,
+                                                                List.of(
+                                                                        text("A", null),
+                                                                        draft,
+                                                                        text("D", null),
+                                                                        new TrainingData.Content(
+                                                                                "draft_push",
+                                                                                null,
+                                                                                null
+                                                                        ),
+                                                                        text("E", null)
+                                                                )
+                                                        )
+                                                )
+                                        )
+                                )
+                        )
+                )
+        );
+
+        assertEquals(4, result.size());
+
+        assertArrayEquals(new int[]{65}, result.get(0));
+        assertArrayEquals(new int[]{66, 67}, result.get(1));
+        assertArrayEquals(new int[]{68}, result.get(2));
+        assertArrayEquals(new int[]{69}, result.get(3));
     }
 }

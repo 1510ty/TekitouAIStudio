@@ -1,3 +1,4 @@
+
 package com.mc1510ty.TekitouAIStudio.transformer.tokenizer.training;
 
 import com.mc1510ty.TekitouAIStudio.transformer.tokenizer.SpecialTokens;
@@ -64,6 +65,7 @@ public final class BPETrainingDataBuilder {
     List<int[]> buildFromRecords(
             Iterable<? extends TrainingData> records
     ) {
+
         Objects.requireNonNull(
                 records,
                 "records must not be null"
@@ -92,11 +94,11 @@ public final class BPETrainingDataBuilder {
             TrainingData data,
             SequenceAssembler assembler
     ) {
+
         if (data instanceof TrainingData.Document document) {
 
             appendContents(
                     document.content(),
-                    document.loss(),
                     assembler
             );
 
@@ -109,13 +111,8 @@ public final class BPETrainingDataBuilder {
 
                 for (TrainingData.Event event : turn.events()) {
 
-                    boolean eventLoss = event.loss() != null
-                            ? event.loss()
-                            : turn.loss();
-
                     appendContents(
                             event.content(),
-                            eventLoss,
                             assembler
                     );
 
@@ -129,21 +126,21 @@ public final class BPETrainingDataBuilder {
     /**
      * Content一覧を処理する。
      *
-     * LossはContent > Event > Turn、
-     * またはContent > Documentの優先順位で決定する。
+     * Lossは参照しない。
+     * BPE語彙学習ではLossの有効・無効に関係なく、
+     * すべてのテキストを収集する。
      */
     private void appendContents(
             List<TrainingData.Content> contents,
-            boolean inheritedLoss,
             SequenceAssembler assembler
     ) {
+
         for (TrainingData.Content content : contents) {
 
-            boolean effectiveLoss = content.loss() != null
-                    ? content.loss()
-                    : inheritedLoss;
-
-            assembler.selectLoss(effectiveLoss);
+            Objects.requireNonNull(
+                    content,
+                    "content must not be null"
+            );
 
             switch (content.type()) {
 
@@ -162,7 +159,29 @@ public final class BPETrainingDataBuilder {
                     assembler.appendLineBreak();
                 }
 
+                case "draft" -> {
+
+                    // Draft開始境界
+                    assembler.finishSequence();
+
+                    // Draft内部を再帰的に処理
+                    appendContents(
+                            content.content(),
+                            assembler
+                    );
+
+                    // Draft終了境界
+                    assembler.finishSequence();
+                }
+
+                case "draft_push" -> {
+
+                    // Draft Push境界
+                    assembler.finishSequence();
+                }
+
                 case "image", "audio", "video" -> {
+
                     // 現時点ではテキスト語彙学習の対象外
                     assembler.finishSequence();
                 }
@@ -187,23 +206,6 @@ public final class BPETrainingDataBuilder {
 
         private int[] tokenBuffer = new int[256];
         private int tokenCount = 0;
-
-        private Boolean currentLoss;
-
-        /**
-         * Loss状態を切り替える。
-         * 状態が変化した場合はSequenceを分割する。
-         */
-        private void selectLoss(boolean loss) {
-
-            if (currentLoss != null
-                    && currentLoss.booleanValue() != loss) {
-
-                finishSequence();
-            }
-
-            currentLoss = loss;
-        }
 
         /**
          * テキストを追加する。
@@ -326,7 +328,6 @@ public final class BPETrainingDataBuilder {
             }
 
             tokenCount = 0;
-            currentLoss = null;
         }
 
         /**

@@ -77,11 +77,7 @@ public final class TrainingDataset implements AutoCloseable {
                                     .toString()
                                     .endsWith(type.getFileSuffix())
                     )
-                    .sorted(
-                            Comparator.comparing(
-                                    path -> path.getFileName().toString()
-                            )
-                    )
+                    .sorted(Comparator.comparingLong(TrainingDataset::getFileNumber))
                     .toList();
         }
 
@@ -89,6 +85,34 @@ public final class TrainingDataset implements AutoCloseable {
             throw new IOException(
                     "対象の学習データファイルが見つかりません: "
                             + type.getFileSuffix()
+            );
+        }
+    }
+
+    private static long getFileNumber(Path path) {
+        String filename = path.getFileName().toString();
+
+        int dotIndex = filename.indexOf('.');
+        if (dotIndex <= 0) {
+            throw new IllegalArgumentException(
+                    "Invalid training data filename: " + filename
+            );
+        }
+
+        String number = filename.substring(0, dotIndex);
+
+        // 0、または先頭に0のない正の整数だけを許可
+        if (!number.matches("0|[1-9][0-9]*")) {
+            throw new IllegalArgumentException(
+                    "Invalid training data filename: " + filename
+            );
+        }
+
+        try {
+            return Long.parseLong(number);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "Training data file number is too large: " + filename, e
             );
         }
     }

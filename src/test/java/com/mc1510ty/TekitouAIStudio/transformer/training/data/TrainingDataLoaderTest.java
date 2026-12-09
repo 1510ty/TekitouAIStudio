@@ -301,4 +301,210 @@ class TrainingDataLoaderTest {
             );
         }
     }
+
+    @Test
+    void testDocumentDefaultLoss() throws IOException {
+
+        Path path = createJsonl(
+                """
+                {"record_type":"document","content":[{"type":"text","value":"文章"}]}
+                """
+        );
+
+        try (TrainingDataLoader loader = new TrainingDataLoader(path)) {
+
+            TrainingData.Document document =
+                    (TrainingData.Document) loader.readNext();
+
+            assertNull(document.loss());
+            assertTrue(document.effectiveLoss());
+        }
+    }
+
+    @Test
+    void testTurnDefaultLoss() throws IOException {
+
+        Path path = createJsonl(
+                """
+                {"record_type":"conversation","turns":[{"role":"user","events":[]},{"role":"assistant","events":[]}]}
+                """
+        );
+
+        try (TrainingDataLoader loader = new TrainingDataLoader(path)) {
+
+            TrainingData.Conversation conversation =
+                    (TrainingData.Conversation) loader.readNext();
+
+            assertFalse(
+                    conversation.turns().get(0).effectiveLoss()
+            );
+
+            assertTrue(
+                    conversation.turns().get(1).effectiveLoss()
+            );
+        }
+    }
+
+    @Test
+    void testSearchAndConsoleResultDefaultLoss() throws IOException {
+
+        Path path = createJsonl(
+                """
+                {"record_type":"conversation","turns":[{"role":"assistant","events":[{"type":"search","content":[{"type":"text","value":"検索語"}]},{"type":"search_result","content":[{"type":"text","value":"検索結果"}]},{"type":"console","content":[{"type":"text","value":"getNowTime"}]},{"type":"console_result","content":[{"type":"text","value":"15:37:55"}]}]}]}
+                """
+        );
+
+        try (TrainingDataLoader loader = new TrainingDataLoader(path)) {
+
+            TrainingData.Turn turn =
+                    ((TrainingData.Conversation) loader.readNext())
+                            .turns().getFirst();
+
+            assertTrue(turn.events().get(0).effectiveLoss(
+                    turn.effectiveLoss()
+            ));
+
+            assertFalse(turn.events().get(1).effectiveLoss(
+                    turn.effectiveLoss()
+            ));
+
+            assertTrue(turn.events().get(2).effectiveLoss(
+                    turn.effectiveLoss()
+            ));
+
+            assertFalse(turn.events().get(3).effectiveLoss(
+                    turn.effectiveLoss()
+            ));
+        }
+    }
+
+    @Test
+    void testNestedDraft() throws IOException {
+
+        Path path = createJsonl(
+                """
+                {"record_type":"conversation","turns":[{"role":"assistant","events":[{"type":"message","content":[{"type":"draft","content":[{"type":"text","value":"最初の下書き"},{"type":"line_break"},{"type":"text","value":"2行目"}]},{"type":"text","value":"修正しよう。"},{"type":"draft","content":[{"type":"text","value":"修正後の下書き"}]},{"type":"draft_push"}]}]}]}
+                """
+        );
+
+        try (TrainingDataLoader loader = new TrainingDataLoader(path)) {
+
+            TrainingData.Turn turn =
+                    ((TrainingData.Conversation) loader.readNext())
+                            .turns().getFirst();
+
+            List<TrainingData.Content> content =
+                    turn.events().getFirst().content();
+
+            assertEquals(4, content.size());
+
+            TrainingData.Content firstDraft = content.get(0);
+
+            assertEquals("draft", firstDraft.type());
+            assertEquals(3, firstDraft.content().size());
+
+            assertEquals(
+                    "最初の下書き",
+                    firstDraft.content().get(0).value()
+            );
+
+            assertEquals(
+                    "line_break",
+                    firstDraft.content().get(1).type()
+            );
+
+            assertEquals(
+                    "2行目",
+                    firstDraft.content().get(2).value()
+            );
+
+            assertEquals(
+                    "修正後の下書き",
+                    content.get(2).content().getFirst().value()
+            );
+
+            assertEquals("draft_push", content.get(3).type());
+        }
+    }
+
+    @Test
+    void testDraftLossInheritance() throws IOException {
+
+        Path path = createJsonl(
+                """
+                {"record_type":"conversation","turns":[{"role":"assistant","events":[{"type":"message","content":[{"type":"draft","content":[{"type":"text","value":"対象"},{"type":"text","value":"除外","loss":false}]}]}]}]}
+                """
+        );
+
+        try (TrainingDataLoader loader = new TrainingDataLoader(path)) {
+
+            TrainingData.Turn turn =
+                    ((TrainingData.Conversation) loader.readNext())
+                            .turns().getFirst();
+
+            TrainingData.Event event =
+                    turn.events().getFirst();
+
+            TrainingData.Content draft =
+                    event.content().getFirst();
+
+            assertTrue(turn.effectiveLoss());
+            assertTrue(event.effectiveLoss(turn.effectiveLoss()));
+
+            assertTrue(
+                    draft.effectiveLoss(event.effectiveLoss(
+                            turn.effectiveLoss()
+                    ))
+            );
+
+            assertTrue(
+                    draft.content().get(0).effectiveLoss(true)
+            );
+
+            assertFalse(
+                    draft.content().get(1).effectiveLoss(true)
+            );
+        }
+    }
+
+    @Test
+    void testExplicitLossOverridesDefaults() throws IOException {
+
+        Path path = createJsonl(
+                """
+                {"record_type":"conversation","turns":[{"role":"user","loss":true,"events":[{"type":"message","loss":true,"content":[{"type":"text","value":"学習対象にする"}]}]}]}
+                """
+        );
+
+        try (TrainingDataLoader loader = new TrainingDataLoader(path)) {
+
+            TrainingData.Turn turn =
+                    ((TrainingData.Conversation) loader.readNext())
+                            .turns().getFirst();
+
+            assertTrue(turn.effectiveLoss());
+
+            assertTrue(
+                    turn.events().getFirst().effectiveLoss(true)
+            );
+        }
+    }
+
+    @Test
+    void testDraftRequiresNestedContent() throws IOException {
+
+        Path path = createJsonl(
+                """
+                {"record_type":"conversation","turns":[{"role":"assistant","events":[{"type":"message","content":[{"type":"draft"}]}]}]}
+                """
+        );
+
+        try (TrainingDataLoader loader = new TrainingDataLoader(path)) {
+
+            assertThrows(
+                    IOException.class,
+                    loader::readNext
+            );
+        }
+    }
 }

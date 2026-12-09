@@ -17,14 +17,20 @@ public sealed interface TrainingData
      * 事前学習用データ。
      */
     record Document(
-            boolean loss,
+            Boolean loss,
             List<Content> content
     ) implements TrainingData {
 
         public Document {
-            content = TrainingData.immutableList(
-                    content, "content"
-            );
+            content = immutableList(content, "content");
+        }
+
+        /**
+         * DocumentのLossを解決する。
+         * 既定値はtrue。
+         */
+        public boolean effectiveLoss() {
+            return loss != null ? loss : true;
         }
     }
 
@@ -36,9 +42,7 @@ public sealed interface TrainingData
     ) implements TrainingData {
 
         public Conversation {
-            turns = TrainingData.immutableList(
-                    turns, "turns"
-            );
+            turns = immutableList(turns, "turns");
         }
     }
 
@@ -47,14 +51,25 @@ public sealed interface TrainingData
      */
     record Turn(
             String role,
-            boolean loss,
+            Boolean loss,
             List<Event> events
     ) {
+
         public Turn {
-            role = TrainingData.requireText(role, "role");
-            events = TrainingData.immutableList(
-                    events, "events"
-            );
+            role = requireText(role, "role");
+            events = immutableList(events, "events");
+        }
+
+        /**
+         * TurnのLossを解決する。
+         *
+         * user: false
+         * その他: true
+         */
+        public boolean effectiveLoss() {
+            return loss != null
+                    ? loss
+                    : !role.equals("user");
         }
     }
 
@@ -66,24 +81,79 @@ public sealed interface TrainingData
             Boolean loss,
             List<Content> content
     ) {
+
         public Event {
-            type = TrainingData.requireText(type, "type");
-            content = TrainingData.immutableList(
-                    content, "content"
-            );
+            type = requireText(type, "type");
+            content = immutableList(content, "content");
+        }
+
+        /**
+         * EventのLossを解決する。
+         *
+         * search_result / console_resultはfalse。
+         * その他は親Turnから継承する。
+         */
+        public boolean effectiveLoss(boolean inheritedLoss) {
+
+            if (loss != null) {
+                return loss;
+            }
+
+            return switch (type) {
+                case "search_result", "console_result" -> false;
+                default -> inheritedLoss;
+            };
         }
     }
 
     /**
-     * テキストや改行などのコンテンツ。
+     * テキスト・改行・下書きなどのコンテンツ。
+     *
+     * draftなどは内部にContentを持つ。
      */
     record Content(
             String type,
             String value,
-            Boolean loss
+            Boolean loss,
+            List<Content> content
     ) {
+
         public Content {
-            type = TrainingData.requireText(type, "type");
+            type = requireText(type, "type");
+            content = immutableList(content, "content");
+
+            if (type.equals("text")) {
+
+                Objects.requireNonNull(
+                        value,
+                        "text content value"
+                );
+
+                if (!content.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "text content cannot contain nested content"
+                    );
+                }
+            }
+        }
+
+        /**
+         * 従来の3引数コンストラクタ。
+         */
+        public Content(
+                String type,
+                String value,
+                Boolean loss
+        ) {
+            this(type, value, loss, List.of());
+        }
+
+        /**
+         * ContentのLossを解決する。
+         * 既定値は親からの継承。
+         */
+        public boolean effectiveLoss(boolean inheritedLoss) {
+            return loss != null ? loss : inheritedLoss;
         }
     }
 

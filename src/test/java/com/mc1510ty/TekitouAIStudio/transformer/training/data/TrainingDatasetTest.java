@@ -19,11 +19,20 @@ class TrainingDatasetTest {
     /**
      * 複数ファイルをファイル名順に読み込めるか。
      */
+
     @Test
     void testMultipleFiles() throws IOException {
 
         Files.writeString(
-                tempDir.resolve("0002.zizenn.jsonl"),
+                tempDir.resolve("10.zizenn.jsonl"),
+                """
+                {"record_type":"document","loss":true,"content":[{"type":"text","value":"文章C"}]}
+                """,
+                StandardCharsets.UTF_8
+        );
+
+        Files.writeString(
+                tempDir.resolve("2.zizenn.jsonl"),
                 """
                 {"record_type":"document","loss":true,"content":[{"type":"text","value":"文章B"}]}
                 """,
@@ -31,7 +40,7 @@ class TrainingDatasetTest {
         );
 
         Files.writeString(
-                tempDir.resolve("0001.zizenn.jsonl"),
+                tempDir.resolve("1.zizenn.jsonl"),
                 """
                 {"record_type":"document","loss":true,"content":[{"type":"text","value":"文章A"}]}
                 """,
@@ -40,7 +49,7 @@ class TrainingDatasetTest {
 
         // 対象外のファイル
         Files.writeString(
-                tempDir.resolve("0001.taiwa.jsonl"),
+                tempDir.resolve("1.taiwa.jsonl"),
                 "{}",
                 StandardCharsets.UTF_8
         );
@@ -51,21 +60,26 @@ class TrainingDatasetTest {
                              TrainingDataset.Type.PRETRAINING
                      )) {
 
-            assertEquals(2, dataset.getFileCount());
+            assertEquals(3, dataset.getFileCount());
 
             TrainingData first = dataset.readNext();
             TrainingData second = dataset.readNext();
             TrainingData third = dataset.readNext();
+            TrainingData fourth = dataset.readNext();
 
             assertNotNull(first);
             assertNotNull(second);
-            assertNull(third);
+            assertNotNull(third);
+            assertNull(fourth);
 
             TrainingData.Document documentA =
                     (TrainingData.Document) first;
 
             TrainingData.Document documentB =
                     (TrainingData.Document) second;
+
+            TrainingData.Document documentC =
+                    (TrainingData.Document) third;
 
             assertEquals(
                     "文章A",
@@ -77,7 +91,12 @@ class TrainingDatasetTest {
                     documentB.content().getFirst().value()
             );
 
-            assertEquals(2, dataset.getRecordsRead());
+            assertEquals(
+                    "文章C",
+                    documentC.content().getFirst().value()
+            );
+
+            assertEquals(3, dataset.getRecordsRead());
         }
     }
 

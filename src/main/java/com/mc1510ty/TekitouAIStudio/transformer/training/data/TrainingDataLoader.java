@@ -1,4 +1,3 @@
-
 package com.mc1510ty.TekitouAIStudio.transformer.training.data;
 
 import com.fasterxml.jackson.core.JsonFactory;
@@ -14,7 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-public class TrainingDataLoader implements AutoCloseable {
+public final class TrainingDataLoader implements AutoCloseable {
 
     private final BufferedReader reader;
     private final JsonFactory jsonFactory;
@@ -37,12 +36,14 @@ public class TrainingDataLoader implements AutoCloseable {
     /**
      * JSONLから次の1レコードを読み込む。
      *
-     * @return TrainingData、ファイル終端ならnull
+     * @return TrainingData。ファイル終端ならnull。
      */
     public TrainingData readNext() throws IOException {
 
         if (closed) {
-            throw new IOException("TrainingDataLoaderは閉じられています");
+            throw new IOException(
+                    "TrainingDataLoaderは閉じられています"
+            );
         }
 
         String line;
@@ -51,7 +52,6 @@ public class TrainingDataLoader implements AutoCloseable {
 
             lineNumber++;
 
-            // 空行は読み飛ばす
             if (line.isBlank()) {
                 continue;
             }
@@ -64,9 +64,7 @@ public class TrainingDataLoader implements AutoCloseable {
             try (JsonParser parser =
                          jsonFactory.createParser(line)) {
 
-                JsonToken token = parser.nextToken();
-
-                if (token != JsonToken.START_OBJECT) {
+                if (parser.nextToken() != JsonToken.START_OBJECT) {
                     throw new IOException(
                             "JSONのルートはObjectである必要があります"
                     );
@@ -86,8 +84,17 @@ public class TrainingDataLoader implements AutoCloseable {
             } catch (IOException e) {
 
                 throw new IOException(
-                        "JSONL " + lineNumber +
-                                "行目: " + e.getMessage(),
+                        "JSONL " + lineNumber
+                                + "行目: " + e.getMessage(),
+                        e
+                );
+
+            } catch (IllegalArgumentException | NullPointerException e) {
+
+                throw new IOException(
+                        "JSONL " + lineNumber
+                                + "行目: データ構造が不正です: "
+                                + e.getMessage(),
                         e
                 );
             }
@@ -97,7 +104,7 @@ public class TrainingDataLoader implements AutoCloseable {
     }
 
     /**
-     * 1レコードを解析する。
+     * ルートレコードを解析する。
      */
     private TrainingData readRecord(
             JsonParser parser
@@ -106,39 +113,48 @@ public class TrainingDataLoader implements AutoCloseable {
         String recordType = null;
 
         Boolean documentLoss = null;
+        boolean hasDocumentLoss = false;
 
         List<TrainingData.Content> content = null;
         List<TrainingData.Turn> turns = null;
 
-        while (parser.nextToken() != JsonToken.END_OBJECT) {
+        JsonToken token;
 
-            String field = parser.currentName();
-
-            if (field == null) {
-                throw new IOException("不正なJSON構造です");
-            }
-
-            JsonToken token = parser.nextToken();
+        while ((token = parser.nextToken()) != JsonToken.END_OBJECT) {
 
             if (token == null) {
-                throw new IOException("JSONが途中で終了しています");
+                throw new IOException(
+                        "JSONが途中で終了しています"
+                );
             }
+
+            if (token != JsonToken.FIELD_NAME) {
+                throw new IOException(
+                        "不正なJSONフィールドです"
+                );
+            }
+
+            String field = parser.currentName();
+            JsonToken valueToken = nextValueToken(parser, field);
 
             switch (field) {
 
                 case "record_type" ->
-                        recordType = readString(parser, token);
+                        recordType = readString(parser, valueToken);
 
-                case "loss" ->
-                        documentLoss = readRequiredBoolean(
-                                parser, token
-                        );
+                case "loss" -> {
+                    documentLoss = readNullableBoolean(
+                            parser,
+                            valueToken
+                    );
+                    hasDocumentLoss = true;
+                }
 
                 case "content" ->
-                        content = readContentArray(parser, token);
+                        content = readContentArray(parser, valueToken);
 
                 case "turns" ->
-                        turns = readTurnArray(parser, token);
+                        turns = readTurnArray(parser, valueToken);
 
                 default -> parser.skipChildren();
             }
@@ -154,9 +170,9 @@ public class TrainingDataLoader implements AutoCloseable {
 
             case "document" -> {
 
-                if (documentLoss == null || content == null) {
+                if (content == null) {
                     throw new IOException(
-                            "Documentに必要な項目がありません"
+                            "Documentにcontentがありません"
                     );
                 }
 
@@ -180,7 +196,7 @@ public class TrainingDataLoader implements AutoCloseable {
                     );
                 }
 
-                if (documentLoss != null || content != null) {
+                if (hasDocumentLoss || content != null) {
                     throw new IOException(
                             "ConversationにDocument用の項目があります"
                     );
@@ -207,9 +223,21 @@ public class TrainingDataLoader implements AutoCloseable {
 
         List<TrainingData.Turn> turns = new ArrayList<>();
 
-        while (parser.nextToken() != JsonToken.END_ARRAY) {
+        while (true) {
 
-            if (parser.currentToken() != JsonToken.START_OBJECT) {
+            JsonToken next = parser.nextToken();
+
+            if (next == JsonToken.END_ARRAY) {
+                break;
+            }
+
+            if (next == null) {
+                throw new IOException(
+                        "turnsが途中で終了しています"
+                );
+            }
+
+            if (next != JsonToken.START_OBJECT) {
                 throw new IOException(
                         "turnsの要素はObjectである必要があります"
                 );
@@ -223,6 +251,8 @@ public class TrainingDataLoader implements AutoCloseable {
 
     /**
      * Turnを解析する。
+     *
+     * lossは省略可能。
      */
     private TrainingData.Turn readTurn(
             JsonParser parser
@@ -233,27 +263,41 @@ public class TrainingDataLoader implements AutoCloseable {
 
         List<TrainingData.Event> events = null;
 
-        while (parser.nextToken() != JsonToken.END_OBJECT) {
+        JsonToken token;
+
+        while ((token = parser.nextToken()) != JsonToken.END_OBJECT) {
+
+            if (token == null) {
+                throw new IOException(
+                        "Turnが途中で終了しています"
+                );
+            }
+
+            if (token != JsonToken.FIELD_NAME) {
+                throw new IOException(
+                        "不正なTurnフィールドです"
+                );
+            }
 
             String field = parser.currentName();
-            JsonToken token = parser.nextToken();
+            JsonToken valueToken = nextValueToken(parser, field);
 
             switch (field) {
 
                 case "role" ->
-                        role = readString(parser, token);
+                        role = readString(parser, valueToken);
 
                 case "loss" ->
-                        loss = readRequiredBoolean(parser, token);
+                        loss = readNullableBoolean(parser, valueToken);
 
                 case "events" ->
-                        events = readEventArray(parser, token);
+                        events = readEventArray(parser, valueToken);
 
                 default -> parser.skipChildren();
             }
         }
 
-        if (role == null || loss == null || events == null) {
+        if (role == null || events == null) {
             throw new IOException(
                     "Turnに必要な項目がありません"
             );
@@ -278,9 +322,21 @@ public class TrainingDataLoader implements AutoCloseable {
 
         List<TrainingData.Event> events = new ArrayList<>();
 
-        while (parser.nextToken() != JsonToken.END_ARRAY) {
+        while (true) {
 
-            if (parser.currentToken() != JsonToken.START_OBJECT) {
+            JsonToken next = parser.nextToken();
+
+            if (next == JsonToken.END_ARRAY) {
+                break;
+            }
+
+            if (next == null) {
+                throw new IOException(
+                        "eventsが途中で終了しています"
+                );
+            }
+
+            if (next != JsonToken.START_OBJECT) {
                 throw new IOException(
                         "eventsの要素はObjectである必要があります"
                 );
@@ -294,6 +350,8 @@ public class TrainingDataLoader implements AutoCloseable {
 
     /**
      * Eventを解析する。
+     *
+     * lossは省略可能。
      */
     private TrainingData.Event readEvent(
             JsonParser parser
@@ -304,21 +362,35 @@ public class TrainingDataLoader implements AutoCloseable {
 
         List<TrainingData.Content> content = null;
 
-        while (parser.nextToken() != JsonToken.END_OBJECT) {
+        JsonToken token;
+
+        while ((token = parser.nextToken()) != JsonToken.END_OBJECT) {
+
+            if (token == null) {
+                throw new IOException(
+                        "Eventが途中で終了しています"
+                );
+            }
+
+            if (token != JsonToken.FIELD_NAME) {
+                throw new IOException(
+                        "不正なEventフィールドです"
+                );
+            }
 
             String field = parser.currentName();
-            JsonToken token = parser.nextToken();
+            JsonToken valueToken = nextValueToken(parser, field);
 
             switch (field) {
 
                 case "type" ->
-                        type = readString(parser, token);
+                        type = readString(parser, valueToken);
 
                 case "loss" ->
-                        loss = readNullableBoolean(parser, token);
+                        loss = readNullableBoolean(parser, valueToken);
 
                 case "content" ->
-                        content = readContentArray(parser, token);
+                        content = readContentArray(parser, valueToken);
 
                 default -> parser.skipChildren();
             }
@@ -349,9 +421,21 @@ public class TrainingDataLoader implements AutoCloseable {
 
         List<TrainingData.Content> contents = new ArrayList<>();
 
-        while (parser.nextToken() != JsonToken.END_ARRAY) {
+        while (true) {
 
-            if (parser.currentToken() != JsonToken.START_OBJECT) {
+            JsonToken next = parser.nextToken();
+
+            if (next == JsonToken.END_ARRAY) {
+                break;
+            }
+
+            if (next == null) {
+                throw new IOException(
+                        "contentが途中で終了しています"
+                );
+            }
+
+            if (next != JsonToken.START_OBJECT) {
                 throw new IOException(
                         "contentの要素はObjectである必要があります"
                 );
@@ -365,6 +449,8 @@ public class TrainingDataLoader implements AutoCloseable {
 
     /**
      * Contentを解析する。
+     *
+     * draftの場合は内部のContentを再帰的に解析する。
      */
     private TrainingData.Content readContent(
             JsonParser parser
@@ -375,21 +461,43 @@ public class TrainingDataLoader implements AutoCloseable {
 
         Boolean loss = null;
 
-        while (parser.nextToken() != JsonToken.END_OBJECT) {
+        List<TrainingData.Content> nestedContent = null;
+
+        JsonToken token;
+
+        while ((token = parser.nextToken()) != JsonToken.END_OBJECT) {
+
+            if (token == null) {
+                throw new IOException(
+                        "Contentが途中で終了しています"
+                );
+            }
+
+            if (token != JsonToken.FIELD_NAME) {
+                throw new IOException(
+                        "不正なContentフィールドです"
+                );
+            }
 
             String field = parser.currentName();
-            JsonToken token = parser.nextToken();
+            JsonToken valueToken = nextValueToken(parser, field);
 
             switch (field) {
 
                 case "type" ->
-                        type = readString(parser, token);
+                        type = readString(parser, valueToken);
 
                 case "value" ->
-                        value = readNullableString(parser, token);
+                        value = readNullableString(parser, valueToken);
 
                 case "loss" ->
-                        loss = readNullableBoolean(parser, token);
+                        loss = readNullableBoolean(parser, valueToken);
+
+                case "content" ->
+                        nestedContent = readContentArray(
+                                parser,
+                                valueToken
+                        );
 
                 default -> parser.skipChildren();
             }
@@ -401,21 +509,69 @@ public class TrainingDataLoader implements AutoCloseable {
             );
         }
 
-        if (type.equals("text") && value == null) {
+        if (type.equals("draft")) {
+
+            if (nestedContent == null) {
+                throw new IOException(
+                        "draftにcontentがありません"
+                );
+            }
+
+            if (value != null) {
+                throw new IOException(
+                        "draftにvalueは指定できません"
+                );
+            }
+
+        } else if (nestedContent != null && !nestedContent.isEmpty()) {
+
             throw new IOException(
-                    "text型Contentにvalueがありません"
+                    type + "型Contentには入れ子のcontentを指定できません"
             );
         }
 
-        return new TrainingData.Content(
-                type,
-                value,
-                loss
-        );
+        if (nestedContent == null) {
+            nestedContent = List.of();
+        }
+
+        try {
+            return new TrainingData.Content(
+                    type,
+                    value,
+                    loss,
+                    nestedContent
+            );
+
+        } catch (IllegalArgumentException | NullPointerException e) {
+
+            throw new IOException(
+                    "Contentの構造が不正です: " + e.getMessage(),
+                    e
+            );
+        }
     }
 
     /**
-     * 必須の文字列を取得する。
+     * 次のフィールド値を取得する。
+     */
+    private JsonToken nextValueToken(
+            JsonParser parser,
+            String field
+    ) throws IOException {
+
+        JsonToken token = parser.nextToken();
+
+        if (token == null) {
+            throw new IOException(
+                    field + "の値がありません"
+            );
+        }
+
+        return token;
+    }
+
+    /**
+     * 必須文字列を取得する。
      */
     private String readString(
             JsonParser parser,
@@ -424,7 +580,8 @@ public class TrainingDataLoader implements AutoCloseable {
 
         if (token != JsonToken.VALUE_STRING) {
             throw new IOException(
-                    "文字列が必要ですが、" + token + "が指定されました"
+                    "文字列が必要ですが、"
+                            + token + "が指定されました"
             );
         }
 
@@ -447,25 +604,6 @@ public class TrainingDataLoader implements AutoCloseable {
     }
 
     /**
-     * 必須のBooleanを取得する。
-     */
-    private boolean readRequiredBoolean(
-            JsonParser parser,
-            JsonToken token
-    ) throws IOException {
-
-        return switch (token) {
-
-            case VALUE_TRUE -> true;
-            case VALUE_FALSE -> false;
-
-            default -> throw new IOException(
-                    "Booleanが必要ですが、" + token + "が指定されました"
-            );
-        };
-    }
-
-    /**
      * nullを許可するBooleanを取得する。
      */
     private Boolean readNullableBoolean(
@@ -477,11 +615,20 @@ public class TrainingDataLoader implements AutoCloseable {
             return null;
         }
 
-        return readRequiredBoolean(parser, token);
+        return switch (token) {
+
+            case VALUE_TRUE -> true;
+            case VALUE_FALSE -> false;
+
+            default -> throw new IOException(
+                    "Booleanが必要ですが、"
+                            + token + "が指定されました"
+            );
+        };
     }
 
     /**
-     * 配列型であることを確認する。
+     * Array型であることを確認する。
      */
     private void requireArray(
             JsonToken token,
@@ -495,9 +642,6 @@ public class TrainingDataLoader implements AutoCloseable {
         }
     }
 
-    /**
-     * 現在の行番号を取得する。
-     */
     public long getLineNumber() {
         return lineNumber;
     }
