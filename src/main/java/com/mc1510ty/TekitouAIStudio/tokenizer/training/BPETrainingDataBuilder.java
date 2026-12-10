@@ -3,8 +3,8 @@ package com.mc1510ty.TekitouAIStudio.tokenizer.training;
 
 import com.mc1510ty.TekitouAIStudio.tokenizer.SpecialTokens;
 import com.mc1510ty.TekitouAIStudio.tokenizer.Tokenizer;
-import com.mc1510ty.TekitouAIStudio.transformer.training.data.TrainingData;
-import com.mc1510ty.TekitouAIStudio.transformer.training.data.TrainingDataset;
+import com.mc1510ty.TekitouAIStudio.training.data.TrainingData;
+import com.mc1510ty.TekitouAIStudio.training.data.TrainingDataset;
 
 import java.io.IOException;
 import java.util.ArrayList;

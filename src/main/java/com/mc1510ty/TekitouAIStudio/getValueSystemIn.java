@@ -11,10 +11,10 @@ public class getValueSystemIn {
         this.scanner = scanner;
     }
 
-    public int getIntRangeScanner(String message, int range1, int range2) {
-        int interger;
+    public long getLongRangeScanner(String message, int range1, int range2) {
+        long interger;
         while (true) {
-            interger = getIntScanner(message);
+            interger = getLongScanner(message);
             if (interger >= range1 && interger <= range2) {
                 break;
             }
@@ -23,15 +23,15 @@ public class getValueSystemIn {
         return interger;
     }
 
-    public int getIntScanner(String message) {
-        int suuti;
+    public long getLongScanner(String message) {
+        long suuti;
         while (true) {
             String str = taiwa(message);
             try {
                 suuti = Integer.parseInt(str);
                 return suuti;
             } catch (Throwable _) {
-                IO.println("intでお願いします");
+                IO.println("longでお願いします");
             }
         }
     }

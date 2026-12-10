@@ -1,4 +1,4 @@
-package com.mc1510ty.TekitouAIStudio.transformer.training.encoding;
+package com.mc1510ty.TekitouAIStudio.training.encoding;
 
 import java.util.Objects;
 

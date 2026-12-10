@@ -1,14 +1,19 @@
 package com.mc1510ty.TekitouAIStudio.CustomScalarLSTM;
 
-import java.util.Arrays;
-import java.util.Objects;
-import java.util.Random;
+import com.mc1510ty.TekitouAIStudio.AdamWOptimizer;
+import com.mc1510ty.TekitouAIStudio.model.LayerType;
+import com.mc1510ty.TekitouAIStudio.training.encoding.EncodedSequence;
+
+import java.util.*;
+
+import static com.mc1510ty.TekitouAIStudio.model.LayerType.*;
 
 /**
- * A next-token language model built from a token embedding, one sLSTM layer,
+ * A next-token language model built from a token embedding,
+ * stacked sLSTM layers with residual connections,
  * and a vocabulary projection.
  *
- * Training is performed one sequence at a time with BPTT and SGD.
+ * Training is performed one sequence at a time with BPTT and AdamW.
  */
 public final class ScalarLanguageModel {
 
@@ -22,22 +27,48 @@ public final class ScalarLanguageModel {
 
     private final boolean[] outputTokenAllowed;
 
-    private final CustomScalarLSTM recurrent;
+    private final HybridModel recurrent;
+
+    private final AdamWOptimizer optimizer;
+
+    private final int layerCount;
+
 
     public ScalarLanguageModel(
             int vocabularySize,
-            int embeddingSize,
-            int hiddenSize,
-            long seed
+            ScalarBPEModelConfig config,
+            boolean[] outputTokenAllowed
     ) {
-        this(vocabularySize, embeddingSize, hiddenSize, seed, null);
+        this(
+                vocabularySize,
+                Objects.requireNonNull(config, "config").embeddingSize(),
+                config.hiddenSize(),
+                Collections.nCopies(
+                        config.layerCount(),
+                        LayerType.SCALAR_LSTM
+                ),
+                config.modelSeed(),
+                config.adamWeightDecay(),
+                config.adamBeta1(),
+                config.adamBeta2(),
+                config.adamEpsilon(),
+                outputTokenAllowed
+        );
     }
 
+    /**
+     * Creates a language model with a custom layer architecture.
+     */
     public ScalarLanguageModel(
             int vocabularySize,
             int embeddingSize,
             int hiddenSize,
-            long seed,
+            List<LayerType> layerTypes,
+            long modelSeed,
+            double adamWeightDecay,
+            double adamBeta1,
+            double adamBeta2,
+            double adamEpsilon,
             boolean[] outputTokenAllowed
     ) {
         if (vocabularySize <= 1) {
@@ -45,15 +76,27 @@ public final class ScalarLanguageModel {
                     "vocabularySize must be greater than 1"
             );
         }
+
         if (embeddingSize <= 0 || hiddenSize <= 0) {
             throw new IllegalArgumentException(
-                    "Embedding and hidden sizes must be positive"
+                    "Dimensions must be positive"
+            );
+        }
+
+        Objects.requireNonNull(layerTypes, "layerTypes");
+
+        List<LayerType> architecture = List.copyOf(layerTypes);
+
+        if (architecture.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "At least one layer is required"
             );
         }
 
         this.vocabularySize = vocabularySize;
         this.embeddingSize = embeddingSize;
         this.hiddenSize = hiddenSize;
+        this.layerCount = architecture.size();
 
         if (outputTokenAllowed == null) {
             this.outputTokenAllowed = new boolean[vocabularySize];
@@ -64,36 +107,128 @@ public final class ScalarLanguageModel {
                         "outputTokenAllowed length must equal vocabularySize"
                 );
             }
+
             this.outputTokenAllowed = outputTokenAllowed.clone();
         }
 
         boolean hasAllowedToken = false;
+
         for (boolean allowed : this.outputTokenAllowed) {
             hasAllowedToken |= allowed;
         }
+
         if (!hasAllowedToken) {
             throw new IllegalArgumentException(
                     "At least one output token must be allowed"
             );
         }
 
-        Random random = new Random(seed);
+        // Build the configured architecture.
+        recurrent = new HybridModel(
+                createLayers(
+                        embeddingSize,
+                        hiddenSize,
+                        architecture,
+                        modelSeed ^ 0x5DEECE66DL
+                )
+        );
+
+        Random random = new Random(modelSeed);
 
         embedding = initializeWeights(
-                vocabularySize, embeddingSize, random
+                vocabularySize,
+                embeddingSize,
+                random
         );
 
         outputWeights = initializeWeights(
-                vocabularySize, hiddenSize, random
+                vocabularySize,
+                hiddenSize,
+                random
         );
 
         outputBias = new double[vocabularySize];
 
-        recurrent = new CustomScalarLSTM(
-                embeddingSize,
-                hiddenSize,
-                seed ^ 0x5DEECE66DL
+        // Register all trainable parameters.
+        double[][][] recurrentMatrices =
+                recurrent.getParameterMatrices();
+
+        double[][][] optimizerMatrices = Arrays.copyOf(
+                recurrentMatrices,
+                recurrentMatrices.length + 2
         );
+
+        optimizerMatrices[recurrentMatrices.length] = outputWeights;
+        optimizerMatrices[recurrentMatrices.length + 1] = embedding;
+
+        double[][] recurrentVectors =
+                recurrent.getParameterVectors();
+
+        double[][] optimizerVectors = Arrays.copyOf(
+                recurrentVectors,
+                recurrentVectors.length + 1
+        );
+
+        optimizerVectors[recurrentVectors.length] = outputBias;
+
+        optimizer = new AdamWOptimizer(
+                optimizerMatrices,
+                optimizerVectors,
+                adamWeightDecay,
+                adamBeta1,
+                adamBeta2,
+                adamEpsilon
+        );
+    }
+
+    private static List<ModelLayer> createLayers(
+            int embeddingSize,
+            int hiddenSize,
+            List<LayerType> layerTypes,
+            long seed
+    ) {
+        List<ModelLayer> layers = new ArrayList<>(
+                layerTypes.size()
+        );
+
+        for (int i = 0; i < layerTypes.size(); i++) {
+
+            LayerType type = Objects.requireNonNull(
+                    layerTypes.get(i),
+                    "layerTypes[" + i + "]"
+            );
+
+            int inputSize = i == 0
+                    ? embeddingSize
+                    : hiddenSize;
+
+            long layerSeed =
+                    seed + 0x9E3779B97F4A7C15L * i;
+
+            ModelLayer layer = switch (type) {
+
+                case SCALAR_LSTM ->
+                        new ScalarLSTMLayer(
+                                inputSize,
+                                hiddenSize,
+                                layerSeed
+                        );
+
+                case MATRIX_LSTM ->
+                        throw new UnsupportedOperationException(
+                                "Matrix LSTM is not implemented yet"
+                        );
+
+                case TRANSFORMER ->
+                        throw new UnsupportedOperationException(
+                                "Transformer is not implemented yet"
+                        );
+            };
+
+            layers.add(layer);
+        }
+
+        return List.copyOf(layers);
     }
 
     /** Creates a fresh recurrent state for one independent sequence/conversation. */
@@ -202,57 +337,182 @@ public final class ScalarLanguageModel {
      * Each input token predicts the target token at the same array position.
      */
     public double loss(int[] inputTokenIds, int[] targetTokenIds) {
-        validateTrainingData(inputTokenIds, targetTokenIds);
-        ForwardPass pass = forwardForTraining(inputTokenIds);
-        return calculateLoss(pass.logits, targetTokenIds);
+        return loss(inputTokenIds, targetTokenIds, null);
     }
 
-    /**
-     * Performs one SGD update on an aligned input/target sequence.
-     * Returns the loss measured before the update.
-     */
+    public double loss(EncodedSequence sequence) {
+        Objects.requireNonNull(sequence, "sequence");
+
+        int[] tokenIds = sequence.tokenIds();
+        boolean[] mask = sequence.lossMask();
+
+        if (tokenIds.length < 2) {
+            throw new IllegalArgumentException("At least two tokens are required");
+        }
+
+        int[] inputs = Arrays.copyOf(tokenIds, tokenIds.length - 1);
+        int[] targets = Arrays.copyOfRange(tokenIds, 1, tokenIds.length);
+        boolean[] targetMask = Arrays.copyOfRange(mask, 1, mask.length);
+
+        return loss(inputs, targets, targetMask);
+    }
+
+    private double loss(
+            int[] inputTokenIds,
+            int[] targetTokenIds,
+            boolean[] targetLossMask
+    ) {
+        validateTrainingData(
+                inputTokenIds,
+                targetTokenIds,
+                targetLossMask
+        );
+
+        int supervisedTokenCount = countLossTargets(
+                targetLossMask,
+                targetTokenIds.length
+        );
+
+        if (supervisedTokenCount == 0) {
+            return 0.0;
+        }
+
+        ForwardPass pass = forwardForTraining(inputTokenIds);
+
+        return calculateLoss(
+                pass.logits,
+                targetTokenIds,
+                targetLossMask
+        );
+    }
+
     public double train(
             int[] inputTokenIds,
             int[] targetTokenIds,
             double learningRate,
             double maxGradientNorm
     ) {
-        validateTrainingData(inputTokenIds, targetTokenIds);
-        if (!(learningRate > 0.0) || !Double.isFinite(learningRate)) {
-            throw new IllegalArgumentException("learningRate must be finite and positive");
+        return train(
+                inputTokenIds,
+                targetTokenIds,
+                null,
+                learningRate,
+                maxGradientNorm
+        );
+    }
+
+    public double train(
+            EncodedSequence sequence,
+            double learningRate,
+            double maxGradientNorm
+    ) {
+        Objects.requireNonNull(sequence, "sequence");
+
+        int[] tokenIds = sequence.tokenIds();
+        boolean[] mask = sequence.lossMask();
+
+        if (tokenIds.length < 2) {
+            throw new IllegalArgumentException("At least two tokens are required");
         }
-        if (!(maxGradientNorm > 0.0) || !Double.isFinite(maxGradientNorm)) {
-            throw new IllegalArgumentException("maxGradientNorm must be finite and positive");
+
+        int[] inputs = Arrays.copyOf(tokenIds, tokenIds.length - 1);
+        int[] targets = Arrays.copyOfRange(tokenIds, 1, tokenIds.length);
+        boolean[] targetMask = Arrays.copyOfRange(mask, 1, mask.length);
+
+        return train(
+                inputs,
+                targets,
+                targetMask,
+                learningRate,
+                maxGradientNorm
+        );
+    }
+
+    private double train(
+            int[] inputTokenIds,
+            int[] targetTokenIds,
+            boolean[] targetLossMask,
+            double learningRate,
+            double maxGradientNorm
+    ) {
+        validateTrainingData(
+                inputTokenIds,
+                targetTokenIds,
+                targetLossMask
+        );
+
+        if (!(learningRate > 0.0) || !Double.isFinite(learningRate)) {
+            throw new IllegalArgumentException(
+                    "learningRate must be finite and positive"
+            );
+        }
+
+        if (!(maxGradientNorm > 0.0)
+                || !Double.isFinite(maxGradientNorm)) {
+            throw new IllegalArgumentException(
+                    "maxGradientNorm must be finite and positive"
+            );
+        }
+
+        int sequenceLength = inputTokenIds.length;
+
+        int supervisedTokenCount = countLossTargets(
+                targetLossMask,
+                sequenceLength
+        );
+
+        if (supervisedTokenCount == 0) {
+            return 0.0;
         }
 
         ForwardPass pass = forwardForTraining(inputTokenIds);
+
         double[][] hidden = pass.hidden;
         double[][] logits = pass.logits;
-        int sequenceLength = inputTokenIds.length;
 
         double loss = 0.0;
-        double[][] hiddenGradients = new double[sequenceLength][hiddenSize];
-        double[][] outputWeightGradients = new double[vocabularySize][hiddenSize];
-        double[] outputBiasGradients = new double[vocabularySize];
 
-        // Softmax + cross-entropy backward.
+        double[][] hiddenGradients =
+                new double[sequenceLength][hiddenSize];
+
+        double[][] outputWeightGradients =
+                new double[vocabularySize][hiddenSize];
+
+        double[] outputBiasGradients =
+                new double[vocabularySize];
+
+        // Softmax + Cross Entropy backward
+        double inverseTokenCount = 1.0 / supervisedTokenCount;
+
         for (int t = 0; t < sequenceLength; t++) {
+
+            if (targetLossMask != null && !targetLossMask[t]) {
+                continue;
+            }
+
             int target = targetTokenIds[t];
+
             double[] probabilities = softmax(logits[t]);
-            loss -= Math.log(Math.max(probabilities[target], 1.0e-300));
+
+            loss -= Math.log(
+                    Math.max(probabilities[target], 1.0e-300)
+            );
 
             probabilities[target] -= 1.0;
-            double inverseSequenceLength = 1.0 / sequenceLength;
 
             for (int vocabId = 0; vocabId < vocabularySize; vocabId++) {
-                double gradient = probabilities[vocabId] * inverseSequenceLength;
+                double gradient =
+                        probabilities[vocabId] * inverseTokenCount;
+
                 outputBiasGradients[vocabId] += gradient;
 
                 if (gradient == 0.0) {
                     continue;
                 }
 
-                double[] weightGradient = outputWeightGradients[vocabId];
+                double[] weightGradient =
+                        outputWeightGradients[vocabId];
+
                 double[] hiddenGradient = hiddenGradients[t];
                 double[] outputWeight = outputWeights[vocabId];
 
@@ -262,47 +522,86 @@ public final class ScalarLanguageModel {
                 }
             }
         }
-        loss /= sequenceLength;
 
-        // Backpropagate through the sLSTM into the embedding vectors.
-        CustomScalarLSTM.Gradients recurrentGradients =
-                recurrent.backward(pass.recurrentPass, hiddenGradients);
-        double[][] embeddingInputGradients = recurrentGradients.getInputGradients();
-        double[][] embeddingGradients = new double[vocabularySize][embeddingSize];
+        loss *= inverseTokenCount;
+
+        // Backpropagation through all sLSTM layers
+        HybridModel.Gradients recurrentGradients =
+                recurrent.backward(
+                        pass.recurrentPass,
+                        hiddenGradients
+                );
+
+        // Embedding gradients
+        double[][] embeddingInputGradients =
+                recurrentGradients.getInputGradients();
+
+        double[][] embeddingGradients =
+                new double[vocabularySize][embeddingSize];
 
         for (int t = 0; t < sequenceLength; t++) {
             double[] destination = embeddingGradients[inputTokenIds[t]];
             double[] source = embeddingInputGradients[t];
+
             for (int j = 0; j < embeddingSize; j++) {
                 destination[j] += source[j];
             }
         }
 
-        // Clip all trainable parts using one global gradient norm.
-        double squaredNorm = recurrentGradients.gradientNorm();
-        squaredNorm *= squaredNorm;
+        // Global gradient clipping
+        double recurrentNorm = recurrentGradients.gradientNorm();
+
+        double squaredNorm = recurrentNorm * recurrentNorm;
         squaredNorm += squaredNorm(outputWeightGradients);
         squaredNorm += squaredNorm(outputBiasGradients);
         squaredNorm += squaredNorm(embeddingGradients);
+
         double gradientNorm = Math.sqrt(squaredNorm);
 
         if (!Double.isFinite(gradientNorm)) {
-            throw new IllegalStateException("Gradient norm is not finite");
+            throw new IllegalStateException(
+                    "Gradient norm is not finite"
+            );
         }
 
         double scale = gradientNorm > maxGradientNorm
                 ? maxGradientNorm / gradientNorm
                 : 1.0;
-        double effectiveLearningRate = learningRate * scale;
 
-        recurrent.applyGradients(
-                recurrentGradients,
-                effectiveLearningRate,
-                Double.MAX_VALUE
+        // Collect all weight gradients
+        double[][][] recurrentWeightGradients =
+                recurrentGradients.getWeightGradients();
+
+        double[][][] allWeightGradients = Arrays.copyOf(
+                recurrentWeightGradients,
+                recurrentWeightGradients.length + 2
         );
-        NeuralMath.update(outputWeights, outputWeightGradients, effectiveLearningRate, 1.0);
-        NeuralMath.update(outputBias, outputBiasGradients, effectiveLearningRate, 1.0);
-        NeuralMath.update(embedding, embeddingGradients, effectiveLearningRate, 1.0);
+
+        allWeightGradients[recurrentWeightGradients.length] =
+                outputWeightGradients;
+
+        allWeightGradients[recurrentWeightGradients.length + 1] =
+                embeddingGradients;
+
+        // Collect all bias gradients
+        double[][] recurrentBiasGradients =
+                recurrentGradients.getBiasGradients();
+
+        double[][] allBiasGradients = Arrays.copyOf(
+                recurrentBiasGradients,
+                recurrentBiasGradients.length + 1
+        );
+
+        allBiasGradients[recurrentBiasGradients.length] =
+                outputBiasGradients;
+
+        // AdamW update
+        optimizer.update(
+                allWeightGradients,
+                allBiasGradients,
+                learningRate,
+                scale
+        );
 
         return loss;
     }
@@ -319,67 +618,35 @@ public final class ScalarLanguageModel {
         return hiddenSize;
     }
 
-    /** Runs a small, deterministic language-model smoke test. */
-    public static void runSelfTest() {
-        ScalarLanguageModel model = new ScalarLanguageModel(8, 8, 16, 1510L);
-
-        int[] sequence = {
-                1, 2, 3, 1, 2, 3, 1, 2, 3,
-                1, 2, 3, 1, 2, 3, 1, 2, 3
-        };
-        int[] inputs = Arrays.copyOf(sequence, sequence.length - 1);
-        int[] targets = Arrays.copyOfRange(sequence, 1, sequence.length);
-
-        System.out.println("=== sLSTM Language Model Test ===");
-        System.out.println("Vocabulary Size: " + model.vocabularySize);
-        System.out.println("Embedding Size: " + model.embeddingSize);
-        System.out.println("Hidden Size: " + model.hiddenSize);
-
-        double initialLoss = model.loss(inputs, targets);
-        double lastLoss = initialLoss;
-        for (int epoch = 0; epoch < 500; epoch++) {
-            lastLoss = model.train(inputs, targets, 0.05, 1.0);
-        }
-        double finalLoss = model.loss(inputs, targets);
-
-        if (!Double.isFinite(initialLoss) || !Double.isFinite(finalLoss)
-                || finalLoss >= initialLoss) {
-            throw new IllegalStateException("Language model training test failed");
-        }
-
-        System.out.printf("Initial Loss: %.6f%n", initialLoss);
-        System.out.printf("Last Training Loss: %.6f%n", lastLoss);
-        System.out.printf("Final Loss: %.6f%n", finalLoss);
-
-        double[] probabilities = model.probabilities(1, model.newState());
-        double probabilitySum = 0.0;
-        for (double probability : probabilities) {
-            if (!Double.isFinite(probability) || probability < 0.0) {
-                throw new IllegalStateException("Invalid softmax probability");
-            }
-            probabilitySum += probability;
-        }
-        if (Math.abs(probabilitySum - 1.0) > 1.0e-10) {
-            throw new IllegalStateException("Softmax probabilities do not sum to 1");
-        }
-
-        System.out.printf("Softmax Sum: %.12f%n", probabilitySum);
-
-        int[] generated = model.generate(new int[]{1, 2, 3}, 12);
-        System.out.println("Greedy Generation: " + Arrays.toString(generated));
-        System.out.println("Expected Pattern:  [1, 2, 3, 1, 2, 3, ...]");
-        System.out.println("sLSTM Language Model Test Completed.");
+    public boolean isOutputTokenAllowed(int tokenId) {
+        validateTokenId(tokenId);
+        return outputTokenAllowed[tokenId];
     }
 
+    public int getLayerCount() {
+        return layerCount;
+    }
     private ForwardPass forwardForTraining(int[] tokenIds) {
         double[][] embedded = new double[tokenIds.length][embeddingSize];
+
         for (int t = 0; t < tokenIds.length; t++) {
             validateTokenId(tokenIds[t]);
-            System.arraycopy(embedding[tokenIds[t]], 0, embedded[t], 0, embeddingSize);
+
+            System.arraycopy(
+                    embedding[tokenIds[t]],
+                    0,
+                    embedded[t],
+                    0,
+                    embeddingSize
+            );
         }
 
-        CustomScalarLSTM.TrainingPass recurrentPass =
-                recurrent.forwardSequenceForTraining(embedded, recurrent.newState());
+        HybridModel.TrainingPass recurrentPass =
+                recurrent.forwardSequenceForTraining(
+                        embedded,
+                        recurrent.newState()
+                );
+
         double[][] hidden = recurrentPass.getOutputs();
         double[][] logits = new double[tokenIds.length][vocabularySize];
 
@@ -403,28 +670,85 @@ public final class ScalarLanguageModel {
         return logits;
     }
 
-    private double calculateLoss(double[][] logits, int[] targets) {
-        double loss = 0.0;
-        for (int t = 0; t < logits.length; t++) {
-            double[] probabilities = softmax(logits[t]);
-            loss -= Math.log(Math.max(probabilities[targets[t]], 1.0e-300));
+    private double calculateLoss(
+            double[][] logits,
+            int[] targets,
+            boolean[] targetLossMask
+    ) {
+        int supervisedTokenCount = countLossTargets(
+                targetLossMask,
+                targets.length
+        );
+
+        if (supervisedTokenCount == 0) {
+            return 0.0;
         }
-        return loss / logits.length;
+
+        double loss = 0.0;
+
+        for (int t = 0; t < logits.length; t++) {
+
+            if (targetLossMask != null && !targetLossMask[t]) {
+                continue;
+            }
+
+            double[] probabilities = softmax(logits[t]);
+
+            loss -= Math.log(
+                    Math.max(probabilities[targets[t]], 1.0e-300)
+            );
+        }
+
+        return loss / supervisedTokenCount;
     }
 
-    private void validateTrainingData(int[] inputs, int[] targets) {
+    private static int countLossTargets(
+            boolean[] lossMask,
+            int sequenceLength
+    ) {
+        if (lossMask == null) {
+            return sequenceLength;
+        }
+
+        int count = 0;
+
+        for (boolean enabled : lossMask) {
+            if (enabled) {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private void validateTrainingData(
+            int[] inputs,
+            int[] targets,
+            boolean[] targetLossMask
+    ) {
         Objects.requireNonNull(inputs, "inputTokenIds");
         Objects.requireNonNull(targets, "targetTokenIds");
+
         if (inputs.length == 0 || inputs.length != targets.length) {
             throw new IllegalArgumentException(
                     "Input and target sequences must have the same non-zero length"
             );
         }
+
+        if (targetLossMask != null
+                && targetLossMask.length != targets.length) {
+            throw new IllegalArgumentException(
+                    "targetLossMask length must equal target sequence length"
+            );
+        }
+
         for (int i = 0; i < inputs.length; i++) {
             validateTokenId(inputs[i]);
             validateTokenId(targets[i]);
-            validateTokenId(inputs[i]);
-            validateOutputTokenId(targets[i]);
+
+            if (targetLossMask == null || targetLossMask[i]) {
+                validateOutputTokenId(targets[i]);
+            }
         }
     }
 
@@ -532,7 +856,7 @@ public final class ScalarLanguageModel {
     }
 
     private record ForwardPass(
-            CustomScalarLSTM.TrainingPass recurrentPass,
+            HybridModel.TrainingPass recurrentPass,
             double[][] hidden,
             double[][] logits
     ) {
@@ -540,9 +864,12 @@ public final class ScalarLanguageModel {
 
     public static final class State {
         private final ScalarLanguageModel owner;
-        private final ScalarLSTMState recurrentState;
+        private final HybridModel.State recurrentState;
 
-        private State(ScalarLanguageModel owner, ScalarLSTMState recurrentState) {
+        private State(
+                ScalarLanguageModel owner,
+                HybridModel.State recurrentState
+        ) {
             this.owner = owner;
             this.recurrentState = recurrentState;
         }
@@ -566,5 +893,15 @@ public final class ScalarLanguageModel {
                     "Target token is excluded from output vocabulary: " + tokenId
             );
         }
+    }
+
+    public AdamWOptimizer.Snapshot snapshotTrainingState() {
+        return optimizer.snapshot();
+    }
+
+    public void restoreTrainingState(
+            AdamWOptimizer.Snapshot snapshot
+    ) {
+        optimizer.restore(snapshot);
     }
 }

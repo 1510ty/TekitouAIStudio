@@ -1,4 +1,4 @@
-package com.mc1510ty.TekitouAIStudio.transformer.training.data;
+package com.mc1510ty.TekitouAIStudio.training.data;
 
 import java.util.List;
 import java.util.Objects;

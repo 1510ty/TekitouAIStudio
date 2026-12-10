@@ -1,9 +1,11 @@
 
-package com.mc1510ty.TekitouAIStudio.transformer.training.data;
+package com.mc1510ty.TekitouAIStudio.training.data;
 
 import java.io.IOException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -61,32 +63,62 @@ public final class TrainingDataset implements AutoCloseable {
         Objects.requireNonNull(directory, "directory");
         this.type = Objects.requireNonNull(type, "type");
 
-        if (!Files.isDirectory(directory)) {
-            throw new IOException(
-                    "データセットディレクトリが存在しません: "
-                            + directory
-            );
+        Path searchDirectory;
+        String fileGlob;
+
+// ディレクトリが指定された場合
+        if (Files.isDirectory(directory)) {
+            searchDirectory = directory;
+            fileGlob = "*" + type.getFileSuffix();
+
+        } else {
+            // Globまたはファイルパスが指定された場合
+            searchDirectory = directory.getParent();
+
+            if (searchDirectory == null) {
+                searchDirectory = Path.of(".");
+            }
+
+            if (!Files.isDirectory(searchDirectory)) {
+                throw new IOException(
+                        "データセットディレクトリが存在しません: "
+                                + searchDirectory
+                );
+            }
+
+            fileGlob = directory.getFileName().toString();
         }
 
-        try (var stream = Files.list(directory)) {
+// Globに一致するファイルを検出
+        List<Path> matchedFiles = new ArrayList<>();
 
-            files = stream
-                    .filter(Files::isRegularFile)
-                    .filter(path ->
-                            path.getFileName()
-                                    .toString()
-                                    .endsWith(type.getFileSuffix())
-                    )
-                    .sorted(Comparator.comparingLong(TrainingDataset::getFileNumber))
-                    .toList();
+        try (DirectoryStream<Path> stream =
+                     Files.newDirectoryStream(searchDirectory, fileGlob)) {
+
+            for (Path path : stream) {
+                if (Files.isRegularFile(path)
+                        && path.getFileName().toString()
+                        .endsWith(type.getFileSuffix())) {
+
+                    matchedFiles.add(path);
+                }
+            }
         }
+
+// ファイル番号順にソート
+        matchedFiles.sort(
+                Comparator.comparingLong(TrainingDataset::getFileNumber)
+        );
+
+        files = List.copyOf(matchedFiles);
 
         if (files.isEmpty()) {
             throw new IOException(
                     "対象の学習データファイルが見つかりません: "
-                            + type.getFileSuffix()
+                            + directory
             );
         }
+
     }
 
     private static long getFileNumber(Path path) {
@@ -274,6 +306,103 @@ public final class TrainingDataset implements AutoCloseable {
             closed = true;
             closeCurrentLoader();
             currentFile = null;
+        }
+    }
+
+    public TrainingDataset(
+            String pattern,
+            Type type
+    ) throws IOException {
+
+        Objects.requireNonNull(pattern, "pattern");
+        this.type = Objects.requireNonNull(type, "type");
+
+        pattern = pattern.strip();
+
+        if (pattern.isEmpty()) {
+            throw new IOException("データセットパスが空です");
+        }
+
+        boolean hasGlob = pattern.contains("*")
+                || pattern.contains("?")
+                || pattern.contains("[")
+                || pattern.contains("{");
+
+        Path searchDirectory;
+        String fileGlob;
+
+        if (hasGlob) {
+            int separator = Math.max(
+                    pattern.lastIndexOf('/'),
+                    pattern.lastIndexOf('\\')
+            );
+
+            String directoryText;
+
+            if (separator == -1) {
+                directoryText = ".";
+            } else if (separator == 2
+                    && pattern.charAt(1) == ':') {
+                directoryText = pattern.substring(0, 3);
+            } else {
+                directoryText = pattern.substring(0, separator);
+            }
+
+            searchDirectory = Path.of(directoryText);
+            fileGlob = pattern.substring(separator + 1);
+
+        } else {
+            Path supplied = Path.of(pattern);
+
+            if (Files.isDirectory(supplied)) {
+                searchDirectory = supplied;
+                fileGlob = "*" + type.getFileSuffix();
+            } else {
+                searchDirectory = supplied.getParent();
+
+                if (searchDirectory == null) {
+                    searchDirectory = Path.of(".");
+                }
+
+                fileGlob = supplied.getFileName().toString();
+            }
+        }
+
+        if (!Files.isDirectory(searchDirectory)) {
+            throw new IOException(
+                    "データセットディレクトリが存在しません: "
+                            + searchDirectory
+            );
+        }
+
+        List<Path> matchedFiles = new ArrayList<>();
+
+        try (DirectoryStream<Path> stream =
+                     Files.newDirectoryStream(searchDirectory, fileGlob)) {
+
+            for (Path path : stream) {
+
+                if (Files.isRegularFile(path)
+                        && path.getFileName().toString()
+                        .endsWith(type.getFileSuffix())) {
+
+                    matchedFiles.add(path);
+                }
+            }
+        }
+
+// ファイル番号順にソート
+        matchedFiles.sort(
+                Comparator.comparingLong(TrainingDataset::getFileNumber)
+        );
+
+        files = List.copyOf(matchedFiles);
+
+        if (files.isEmpty()) {
+            throw new IOException(
+                    "対象の学習データファイルが見つかりません: "
+                            + pattern
+            );
         }
     }
 }

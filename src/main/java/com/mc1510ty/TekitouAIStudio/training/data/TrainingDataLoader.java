@@ -1,4 +1,4 @@
-package com.mc1510ty.TekitouAIStudio.transformer.training.data;
+package com.mc1510ty.TekitouAIStudio.training.data;
 
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonParser;
