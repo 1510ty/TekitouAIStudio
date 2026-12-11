@@ -10,9 +10,9 @@ public final class CustomScalarLSTM {
 
     private static final double EPSILON = 1.0e-12;
 
-    final int inputSize;
-    final int hiddenSize;
-    final ScalarLSTMParameters parameters;
+        final int inputSize;
+        final int hiddenSize;
+        final ScalarLSTMParameters parameters;
 
     public CustomScalarLSTM() {
         this(16, 32, 1510L);

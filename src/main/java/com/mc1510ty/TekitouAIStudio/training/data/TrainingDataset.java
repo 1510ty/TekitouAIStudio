@@ -17,20 +17,14 @@ public final class TrainingDataset implements AutoCloseable {
      */
     public enum Type {
 
-        PRETRAINING(".zizenn.jsonl", "document"),
+        PRETRAINING("document"),
 
-        CONVERSATION(".taiwa.jsonl", "conversation");
+        CONVERSATION("conversation");
 
-        private final String fileSuffix;
         private final String recordType;
 
-        Type(String fileSuffix, String recordType) {
-            this.fileSuffix = fileSuffix;
+        Type(String recordType) {
             this.recordType = recordType;
-        }
-
-        public String getFileSuffix() {
-            return fileSuffix;
         }
 
         public String getRecordType() {
@@ -69,7 +63,7 @@ public final class TrainingDataset implements AutoCloseable {
 // ディレクトリが指定された場合
         if (Files.isDirectory(directory)) {
             searchDirectory = directory;
-            fileGlob = "*" + type.getFileSuffix();
+            fileGlob = "*";
 
         } else {
             // Globまたはファイルパスが指定された場合
@@ -96,10 +90,7 @@ public final class TrainingDataset implements AutoCloseable {
                      Files.newDirectoryStream(searchDirectory, fileGlob)) {
 
             for (Path path : stream) {
-                if (Files.isRegularFile(path)
-                        && path.getFileName().toString()
-                        .endsWith(type.getFileSuffix())) {
-
+                if (Files.isRegularFile(path)) {
                     matchedFiles.add(path);
                 }
             }
@@ -107,7 +98,8 @@ public final class TrainingDataset implements AutoCloseable {
 
 // ファイル番号順にソート
         matchedFiles.sort(
-                Comparator.comparingLong(TrainingDataset::getFileNumber)
+                Comparator.<Path>comparingLong(TrainingDataset::getFileNumber)
+                        .thenComparing(path -> path.getFileName().toString())
         );
 
         files = List.copyOf(matchedFiles);
@@ -122,30 +114,25 @@ public final class TrainingDataset implements AutoCloseable {
     }
 
     private static long getFileNumber(Path path) {
+
         String filename = path.getFileName().toString();
 
         int dotIndex = filename.indexOf('.');
-        if (dotIndex <= 0) {
-            throw new IllegalArgumentException(
-                    "Invalid training data filename: " + filename
-            );
-        }
 
-        String number = filename.substring(0, dotIndex);
+        String number = dotIndex > 0
+                ? filename.substring(0, dotIndex)
+                : filename;
 
-        // 0、または先頭に0のない正の整数だけを許可
+        // 数値で始まらないファイル名は末尾側に並べる
         if (!number.matches("0|[1-9][0-9]*")) {
-            throw new IllegalArgumentException(
-                    "Invalid training data filename: " + filename
-            );
+            return Long.MAX_VALUE;
         }
 
         try {
             return Long.parseLong(number);
+
         } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(
-                    "Training data file number is too large: " + filename, e
-            );
+            return Long.MAX_VALUE;
         }
     }
 
@@ -356,7 +343,7 @@ public final class TrainingDataset implements AutoCloseable {
 
             if (Files.isDirectory(supplied)) {
                 searchDirectory = supplied;
-                fileGlob = "*" + type.getFileSuffix();
+                fileGlob = "*";
             } else {
                 searchDirectory = supplied.getParent();
 
@@ -379,13 +366,8 @@ public final class TrainingDataset implements AutoCloseable {
 
         try (DirectoryStream<Path> stream =
                      Files.newDirectoryStream(searchDirectory, fileGlob)) {
-
             for (Path path : stream) {
-
-                if (Files.isRegularFile(path)
-                        && path.getFileName().toString()
-                        .endsWith(type.getFileSuffix())) {
-
+                if (Files.isRegularFile(path)) {
                     matchedFiles.add(path);
                 }
             }
@@ -394,6 +376,7 @@ public final class TrainingDataset implements AutoCloseable {
 // ファイル番号順にソート
         matchedFiles.sort(
                 Comparator.comparingLong(TrainingDataset::getFileNumber)
+                        .thenComparing(path -> path.getFileName().toString())
         );
 
         files = List.copyOf(matchedFiles);

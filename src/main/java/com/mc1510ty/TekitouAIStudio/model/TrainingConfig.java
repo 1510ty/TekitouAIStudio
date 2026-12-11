@@ -10,9 +10,63 @@ public record TrainingConfig(
         double adamBeta2,
         double adamEpsilon,
 
-        long shuffleSeed
+        long shuffleSeed,
+
+        int trainingWorkerCount,
+        int batchSize
 ) {
+    public TrainingConfig(
+            int targetEpochs,
+            double learningRate,
+            double maxGradientNorm,
+            double adamWeightDecay,
+            double adamBeta1,
+            double adamBeta2,
+            double adamEpsilon,
+            long shuffleSeed
+    ) {
+        this(
+                targetEpochs,
+                learningRate,
+                maxGradientNorm,
+                adamWeightDecay,
+                adamBeta1,
+                adamBeta2,
+                adamEpsilon,
+                shuffleSeed,
+                defaultTrainingWorkerCount(),
+                defaultBatchSize()
+        );
+    }
+
+    private static int defaultTrainingWorkerCount() {
+        return Math.clamp(
+                Runtime.getRuntime().availableProcessors(),
+                1,
+                12
+        );
+    }
+
+    private static int defaultBatchSize() {
+        return Math.max(
+                16,
+                defaultTrainingWorkerCount() * 2
+        );
+    }
+
     public TrainingConfig {
+        if (trainingWorkerCount <= 0) {
+            throw new IllegalArgumentException(
+                    "Training Worker Count must be positive"
+            );
+        }
+
+        if (batchSize <= 0) {
+            throw new IllegalArgumentException(
+                    "Batch Size must be positive"
+            );
+        }
+
         if (targetEpochs <= 0) {
             throw new IllegalArgumentException(
                     "Target Epochs must be positive"

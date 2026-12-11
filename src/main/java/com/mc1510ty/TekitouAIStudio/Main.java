@@ -81,11 +81,6 @@ private final BlockingQueue<String> consoleInput =
             while (true) {
                 config = newLanguageModel();
 
-                if (!validateNewLanguageModelConfig(config)) {
-                    IO.println("ウィザードをやり直します");
-                    continue;
-                }
-
                 printNewLanguageModelConfig(config);
 
                 if (getvaluesystemin.getYesNo(
@@ -96,6 +91,7 @@ private final BlockingQueue<String> consoleInput =
 
                 IO.println("ウィザードを最初からやり直します");
             }
+
             createAndTrainLanguageModel(config);
         } else {
             IO.println("まだ未対応()");
@@ -149,6 +145,7 @@ private final BlockingQueue<String> consoleInput =
 
         TrainingConfig old = config.trainingConfig();
 
+
         TrainingConfig updated = new TrainingConfig(
                 targetEpochs,
                 old.learningRate(),
@@ -157,7 +154,9 @@ private final BlockingQueue<String> consoleInput =
                 old.adamBeta1(),
                 old.adamBeta2(),
                 old.adamEpsilon(),
-                old.shuffleSeed()
+                old.shuffleSeed(),
+                old.trainingWorkerCount(),
+                old.batchSize()
         );
 
         return new NewLanguageModelConfig(
@@ -681,19 +680,71 @@ private final BlockingQueue<String> consoleInput =
             targetVocabularySize = getvaluesystemin.getLongScanner("目標語彙数を入力してください(推奨999999): ");
             minimumPairFrequency = getvaluesystemin.getLongScanner("最小ペア頻度を入力してください(推奨2): ");
         } else {
-            existingTokenizerPath = Path.of(getvaluesystemin.taiwa("トークナイザーのパスを入力してください: "));
+            while (true) {
+                try {
+                    Path candidate = Path.of(
+                            getvaluesystemin.taiwa(
+                                    "トークナイザーのパスを入力してください: "
+                            )
+                    );
+
+                    if (Files.isRegularFile(candidate)) {
+                        existingTokenizerPath = candidate;
+                        break;
+                    }
+
+                    IO.println(
+                            "Tokenizerファイルが見つかりません: " + candidate
+                    );
+
+                } catch (IllegalArgumentException e) {
+                    IO.println("パスの形式が正しくないです");
+                }
+            }
         }
-        String pretrainingDataPath = getvaluesystemin.taiwa("事前学習データのパスを入力してください: ");
-        String conversationDataPath = getvaluesystemin.taiwa("対話学習データのパスを入力してください: ");
+        String pretrainingDataPath = readValidatedDatasetPattern(
+                "事前学習データのパスを入力してください: ",
+                TrainingDataset.Type.PRETRAINING
+        );
+
+        String conversationDataPath = readValidatedDatasetPattern(
+                "対話学習データのパスを入力してください: ",
+                TrainingDataset.Type.CONVERSATION
+        );
 
         long seed = getvaluesystemin.getLongScanner("モデルのシード値を入力してください: ");
 
 
-        int workerCount = Math.clamp(Runtime.getRuntime().availableProcessors(),
-                1, 4);
+        int availableProcessors = Math.max(
+                1,
+                Runtime.getRuntime().availableProcessors()
+        );
+
+        int tokenizerWorkerCount = Math.clamp(
+                availableProcessors,
+                1,
+                4
+        );
+
 
         IO.println();
         IO.println("=== Training Configuration ===");
+
+        int trainingWorkerCount = Math.toIntExact(
+                getvaluesystemin.getLongRangeScanner(
+                        "Training Worker Count (推奨4): ",
+                        1,
+                        availableProcessors
+                )
+        );
+
+        int batchSize = Math.toIntExact(
+                getvaluesystemin.getLongRangeScanner(
+                        "Batch Size (推奨16): ",
+                        1,
+                        1_000_000
+                )
+        );
 
         int targetEpochs = Math.toIntExact(
                 getvaluesystemin.getLongScanner(
@@ -756,12 +807,13 @@ private final BlockingQueue<String> consoleInput =
                         isNewTokenizer,
                         Math.toIntExact(targetVocabularySize),
                         Math.toIntExact(minimumPairFrequency),
-                        workerCount,
+                        tokenizerWorkerCount,
                         existingTokenizerPath
                 ),
 
                 pretrainingDataPath,
                 conversationDataPath,
+
 
                 new TrainingConfig(
                         targetEpochs,
@@ -773,7 +825,9 @@ private final BlockingQueue<String> consoleInput =
                         adamBeta2,
                         adamEpsilon,
 
-                        shuffleSeed
+                        shuffleSeed,
+                        trainingWorkerCount,
+                        batchSize
                 ),
 
                 seed
@@ -832,6 +886,9 @@ private final BlockingQueue<String> consoleInput =
 
         var training = config.trainingConfig();
 
+        IO.println("Training Workers: " + training.trainingWorkerCount());
+        IO.println("Batch Size: " + training.batchSize());
+
         IO.println("Target Epochs: " + training.targetEpochs());
         IO.println("Learning Rate: " + training.learningRate());
         IO.println("Maximum Gradient Norm: "
@@ -852,50 +909,6 @@ private final BlockingQueue<String> consoleInput =
         IO.println("Shuffle Seed: " + training.shuffleSeed());
 
         IO.println("==========================================");
-    }
-
-    private boolean validateNewLanguageModelConfig(
-            NewLanguageModelConfig config
-    ) {
-        try {
-            var tokenizer = config.tokenizerConfig();
-
-            // 既存Tokenizerの存在確認
-            if (!tokenizer.createNew()
-                    && !Files.isRegularFile(
-                    tokenizer.existingTokenizerPath()
-            )) {
-                throw new IOException(
-                        "Tokenizerファイルが存在しません: "
-                                + tokenizer.existingTokenizerPath()
-                );
-            }
-
-            // 事前学習データの確認
-            try (TrainingDataset ignored = new TrainingDataset(
-                    config.pretrainingDataPattern(),
-                    TrainingDataset.Type.PRETRAINING
-            )) {
-                // ファイル検出のみ
-            }
-
-            // 対話学習データの確認
-            try (TrainingDataset ignored = new TrainingDataset(
-                    config.conversationDataPattern(),
-                    TrainingDataset.Type.CONVERSATION
-            )) {
-                // ファイル検出のみ
-            }
-
-            return true;
-
-        } catch (IOException | IllegalArgumentException e) {
-            IO.println();
-            IO.println("設定の検証に失敗しました。");
-            IO.println(e.getMessage());
-
-            return false;
-        }
     }
 
     private void resumeFromCheckpoint() throws IOException {
@@ -958,6 +971,9 @@ private final BlockingQueue<String> consoleInput =
         IO.println("Pretraining Data : " + metadata.pretrainingDataPattern());
         IO.println("Conversation Data: " + metadata.conversationDataPattern());
 
+        IO.println("Training Workers : " + metadata.trainingWorkerCount());
+        IO.println("Batch Size       : " + metadata.batchSize());
+
         // まず学習するか確認
         IO.println();
 
@@ -1007,6 +1023,24 @@ private final BlockingQueue<String> consoleInput =
                         tokenizerPath
                 );
 
+        int trainingWorkerCount = metadata.trainingWorkerCount();
+
+        if (resumeTraining) {
+
+            int availableProcessors = Math.max(
+                    1,
+                    Runtime.getRuntime().availableProcessors()
+            );
+
+            trainingWorkerCount = Math.toIntExact(
+                    getvaluesystemin.getLongRangeScanner(
+                            "Training Worker Count: ",
+                            1,
+                            availableProcessors
+                    )
+            );
+        }
+
         TrainingConfig trainingConfig = new TrainingConfig(
                 newTargetEpochs,
                 metadata.learningRate(),
@@ -1015,7 +1049,9 @@ private final BlockingQueue<String> consoleInput =
                 optimizer.beta1(),
                 optimizer.beta2(),
                 optimizer.epsilon(),
-                metadata.shuffleSeed()
+                metadata.shuffleSeed(),
+                trainingWorkerCount,
+                metadata.batchSize()
         );
 
         NewLanguageModelConfig config = new NewLanguageModelConfig(
@@ -1172,6 +1208,38 @@ private final BlockingQueue<String> consoleInput =
             IO.println();
             IO.println("AI> " + response);
             IO.println();
+        }
+    }
+
+    private String readValidatedDatasetPattern(
+            String prompt,
+            TrainingDataset.Type type
+    ) {
+
+        while (true) {
+
+            String pattern = getvaluesystemin.taiwa(prompt).strip();
+
+            try (TrainingDataset dataset =
+                         new TrainingDataset(pattern, type)) {
+
+                // 最初のレコードを実際に読み込み、record_typeも確認
+                if (dataset.readNext() == null) {
+                    throw new IOException(
+                            "学習データが空です: " + pattern
+                    );
+                }
+
+                return pattern;
+
+            } catch (IOException | IllegalArgumentException e) {
+
+                IO.println();
+                IO.println("学習データの検証に失敗しました。");
+                IO.println(e.getMessage());
+                IO.println("このデータパスだけ再入力してください。");
+                IO.println();
+            }
         }
     }
 

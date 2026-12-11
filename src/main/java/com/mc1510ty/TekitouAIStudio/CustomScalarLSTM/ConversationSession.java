@@ -8,13 +8,9 @@ import com.mc1510ty.TekitouAIStudio.training.encoding.EncodedSequence;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.PriorityQueue;
 import java.util.Random;
-import java.util.Set;
 
 /**
  * Incremental multi-turn conversation generation using persistent sLSTM state.
@@ -32,6 +28,15 @@ public final class ConversationSession {
 
     private long completedTurns;
 
+    // Generation work buffers
+    private int[] candidateTokenIds;
+    private double[] candidateScores;
+    private double[] samplingWeights;
+    private boolean[] repeatedTokens;
+
+    private final int[] generatedTokens;
+    private final int[] pendingText;
+
     ConversationSession(
             ScalarLanguageModel model,
             ByteLevelBPE tokenizer,
@@ -45,6 +50,9 @@ public final class ConversationSession {
 
         this.random = new Random(config.randomSeed());
         this.state = model.newState();
+
+        this.generatedTokens = new int[config.maxNewTokens()];
+        this.pendingText = new int[config.maxNewTokens()];
     }
 
     /**
@@ -74,19 +82,18 @@ public final class ConversationSession {
         feed(SpecialTokens.TURN_ASSISTANT_START_ID);
         feed(SpecialTokens.MESSAGE_START_ID);
 
-        List<Integer> generated = new ArrayList<>(
-                config.maxNewTokens()
-        );
+        ensureGenerationBuffers(nextLogits.length);
 
-        Set<Integer> repeatedTokens = new HashSet<>();
+        Arrays.fill(repeatedTokens, false);
+
+        int generatedCount = 0;
 
         boolean messageEnded = false;
 
         for (int i = 0; i < config.maxNewTokens(); i++) {
 
-            int tokenId = sampleNextToken(repeatedTokens);
+            int tokenId = sampleNextToken();
 
-            // Process the generated token before checking termination.
             feed(tokenId);
 
             if (tokenId == SpecialTokens.MESSAGE_END_ID) {
@@ -94,10 +101,10 @@ public final class ConversationSession {
                 break;
             }
 
-            generated.add(tokenId);
+            generatedTokens[generatedCount++] = tokenId;
 
             if (!SpecialTokens.isSpecialToken(tokenId)) {
-                repeatedTokens.add(tokenId);
+                repeatedTokens[tokenId] = true;
             }
         }
 
@@ -111,7 +118,7 @@ public final class ConversationSession {
 
         completedTurns++;
 
-        return decodeAssistantMessage(generated);
+        return decodeAssistantMessage(generatedTokens, generatedCount);
     }
 
     private EncodedSequence encodeUserTurn(String message) {
@@ -170,15 +177,12 @@ public final class ConversationSession {
     /**
      * Top-K + Top-P sampling with temperature and repetition penalty.
      */
-    private int sampleNextToken(Set<Integer> repeatedTokens) {
+    private int sampleNextToken() {
 
-        PriorityQueue<Candidate> candidates =
-                new PriorityQueue<>(
-                        Comparator.comparingDouble(Candidate::score)
-                );
+        int heapSize = 0;
+        int topK = candidateTokenIds.length;
 
-        int topK = config.topK();
-
+        // Top-K min-heap construction
         for (int tokenId = 0;
              tokenId < nextLogits.length;
              tokenId++) {
@@ -197,55 +201,70 @@ public final class ConversationSession {
                 continue;
             }
 
-            if (repeatedTokens.contains(tokenId)) {
+            if (repeatedTokens[tokenId]) {
                 score = score >= 0.0
                         ? score / config.repetitionPenalty()
                         : score * config.repetitionPenalty();
             }
 
-            Candidate candidate = new Candidate(tokenId, score);
+            if (!Double.isFinite(score)) {
+                continue;
+            }
 
-            if (candidates.size() < topK) {
-                candidates.add(candidate);
-            } else if (score > candidates.peek().score()) {
-                candidates.poll();
-                candidates.add(candidate);
+            if (heapSize < topK) {
+
+                candidateTokenIds[heapSize] = tokenId;
+                candidateScores[heapSize] = score;
+
+                siftUpMinHeap(heapSize);
+                heapSize++;
+
+            } else if (score > candidateScores[0]) {
+
+                candidateTokenIds[0] = tokenId;
+                candidateScores[0] = score;
+
+                siftDownMinHeap(0, heapSize);
             }
         }
 
-        if (candidates.isEmpty()) {
+        if (heapSize == 0) {
             throw new IllegalStateException(
                     "No valid generation token is available"
             );
         }
 
-        List<Candidate> ordered = new ArrayList<>(candidates);
+        // Sort the min-heap into descending score order.
+        for (int end = heapSize - 1; end > 0; end--) {
 
-        ordered.sort(
-                Comparator.comparingDouble(Candidate::score).reversed()
-        );
+            swapCandidates(0, end);
+
+            siftDownMinHeap(0, end);
+        }
 
         // Temperature = 0 means greedy generation.
         if (config.temperature() == 0.0) {
-            return ordered.getFirst().tokenId();
+            return candidateTokenIds[0];
         }
 
         double temperature = config.temperature();
-        double maximum = ordered.getFirst().score();
+        double maximum = candidateScores[0];
 
-        double[] weights = new double[ordered.size()];
         double totalWeight = 0.0;
 
-        for (int i = 0; i < ordered.size(); i++) {
-            weights[i] = Math.exp(
-                    (ordered.get(i).score() - maximum) / temperature
+        for (int i = 0; i < heapSize; i++) {
+
+            double weight = Math.exp(
+                    (candidateScores[i] - maximum) / temperature
             );
 
-            totalWeight += weights[i];
+            samplingWeights[i] = weight;
+            totalWeight += weight;
         }
 
         if (!(totalWeight > 0.0)
                 || !Double.isFinite(totalWeight)) {
+
             throw new IllegalStateException(
                     "Sampling normalization failed"
             );
@@ -256,31 +275,33 @@ public final class ConversationSession {
         int nucleusSize = 0;
 
         do {
-            cumulative += weights[nucleusSize];
+            cumulative += samplingWeights[nucleusSize];
             nucleusSize++;
+
         } while (
-                nucleusSize < weights.length
+                nucleusSize < heapSize
                         && cumulative / totalWeight < config.topP()
         );
 
         double nucleusWeight = 0.0;
 
         for (int i = 0; i < nucleusSize; i++) {
-            nucleusWeight += weights[i];
+            nucleusWeight += samplingWeights[i];
         }
 
         double randomValue =
                 random.nextDouble() * nucleusWeight;
 
         for (int i = 0; i < nucleusSize; i++) {
-            randomValue -= weights[i];
+
+            randomValue -= samplingWeights[i];
 
             if (randomValue <= 0.0) {
-                return ordered.get(i).tokenId();
+                return candidateTokenIds[i];
             }
         }
 
-        return ordered.get(nucleusSize - 1).tokenId();
+        return candidateTokenIds[nucleusSize - 1];
     }
 
     /**
@@ -303,24 +324,30 @@ public final class ConversationSession {
     /**
      * Extracts the latest committed draft when draft_push is present.
      */
-    private String decodeAssistantMessage(List<Integer> tokenIds) {
+    private String decodeAssistantMessage(
+            int[] tokenIds,
+            int tokenCount
+    ) {
 
         StringBuilder plainText = new StringBuilder();
         StringBuilder draftText = new StringBuilder();
         StringBuilder committedDraft = new StringBuilder();
 
-        List<Integer> pendingText = new ArrayList<>();
+        int pendingCount = 0;
 
         boolean insideDraft = false;
         boolean draftClosed = false;
         boolean hasCommittedDraft = false;
 
-        for (int tokenId : tokenIds) {
+        for (int index = 0; index < tokenCount; index++) {
+
+            int tokenId = tokenIds[index];
 
             if (tokenId == SpecialTokens.DRAFT_START_ID) {
 
-                flushText(
+                pendingCount = flushText(
                         pendingText,
+                        pendingCount,
                         insideDraft ? draftText : plainText
                 );
 
@@ -333,7 +360,11 @@ public final class ConversationSession {
 
             if (tokenId == SpecialTokens.DRAFT_END_ID) {
 
-                flushText(pendingText, draftText);
+                pendingCount = flushText(
+                        pendingText,
+                        pendingCount,
+                        draftText
+                );
 
                 insideDraft = false;
                 draftClosed = true;
@@ -343,8 +374,9 @@ public final class ConversationSession {
 
             if (tokenId == SpecialTokens.DRAFT_PUSH_ID) {
 
-                flushText(
+                pendingCount = flushText(
                         pendingText,
+                        pendingCount,
                         insideDraft ? draftText : plainText
                 );
 
@@ -361,8 +393,9 @@ public final class ConversationSession {
 
             if (tokenId == SpecialTokens.LINE_BREAK_ID) {
 
-                flushText(
+                pendingCount = flushText(
                         pendingText,
+                        pendingCount,
                         insideDraft ? draftText : plainText
                 );
 
@@ -379,11 +412,12 @@ public final class ConversationSession {
                 continue;
             }
 
-            pendingText.add(tokenId);
+            pendingText[pendingCount++] = tokenId;
         }
 
         flushText(
                 pendingText,
+                pendingCount,
                 insideDraft ? draftText : plainText
         );
 
@@ -392,32 +426,24 @@ public final class ConversationSession {
                 : plainText.toString();
     }
 
-    private void flushText(
-            List<Integer> tokenBuffer,
+    private int flushText(
+            int[] tokenBuffer,
+            int tokenCount,
             StringBuilder destination
     ) {
-        if (tokenBuffer.isEmpty()) {
-            return;
+        if (tokenCount == 0) {
+            return 0;
         }
 
-        int[] ids = new int[tokenBuffer.size()];
-
-        for (int i = 0; i < ids.length; i++) {
-            ids[i] = tokenBuffer.get(i);
-        }
+        int[] ids = Arrays.copyOf(tokenBuffer, tokenCount);
 
         destination.append(
                 tokenizer.decodeTextLenient(ids)
         );
 
-        tokenBuffer.clear();
+        return 0;
     }
 
-    private record Candidate(
-            int tokenId,
-            double score
-    ) {
-    }
 
     /**
      * Clears the recurrent state and starts a new conversation.
@@ -430,5 +456,81 @@ public final class ConversationSession {
 
     public synchronized long getCompletedTurns() {
         return completedTurns;
+    }
+
+    private void ensureGenerationBuffers(int vocabSize) {
+
+        int topK = Math.min(config.topK(), vocabSize);
+
+        if (topK <= 0) {
+            throw new IllegalStateException("Invalid Top-K size");
+        }
+
+        if (candidateTokenIds == null
+                || candidateTokenIds.length != topK) {
+
+            candidateTokenIds = new int[topK];
+            candidateScores = new double[topK];
+            samplingWeights = new double[topK];
+        }
+
+        if (repeatedTokens == null
+                || repeatedTokens.length != vocabSize) {
+
+            repeatedTokens = new boolean[vocabSize];
+        }
+    }
+
+    private void siftUpMinHeap(int index) {
+
+        while (index > 0) {
+
+            int parent = (index - 1) >>> 1;
+
+            if (candidateScores[parent] <= candidateScores[index]) {
+                break;
+            }
+
+            swapCandidates(parent, index);
+            index = parent;
+        }
+    }
+
+    private void siftDownMinHeap(int index, int heapSize) {
+
+        while (true) {
+
+            int left = index * 2 + 1;
+
+            if (left >= heapSize) {
+                break;
+            }
+
+            int smallest = left;
+            int right = left + 1;
+
+            if (right < heapSize
+                    && candidateScores[right] < candidateScores[left]) {
+                smallest = right;
+            }
+
+            if (candidateScores[index] <= candidateScores[smallest]) {
+                break;
+            }
+
+            swapCandidates(index, smallest);
+            index = smallest;
+        }
+    }
+
+    private void swapCandidates(int a, int b) {
+
+        int tokenId = candidateTokenIds[a];
+        candidateTokenIds[a] = candidateTokenIds[b];
+        candidateTokenIds[b] = tokenId;
+
+        double score = candidateScores[a];
+        candidateScores[a] = candidateScores[b];
+        candidateScores[b] = score;
     }
 }

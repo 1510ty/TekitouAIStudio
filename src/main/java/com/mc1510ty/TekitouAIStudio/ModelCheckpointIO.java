@@ -16,14 +16,17 @@ import java.util.zip.CRC32;
 public final class ModelCheckpointIO {
 
     private static final int MAGIC = 0x54414943; // TAIC
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
 
     private static final int CRC_SIZE = Integer.BYTES;
 
     private static final int MAX_STRING_BYTES = 1_048_576;
     private static final int MAX_LAYER_COUNT = 256;
     private static final int MAX_GROUP_COUNT = 1024;
-    private static final int MAX_DIMENSION = Integer.MAX_VALUE;
+    private static final int MAX_DIMENSION = 10_000_000;
+
+    private static final int MAX_WORKER_COUNT = 1024;
+    private static final int MAX_BATCH_SIZE = 1_000_000;
 
     private ModelCheckpointIO() {
     }
@@ -96,6 +99,7 @@ public final class ModelCheckpointIO {
     }
 
     public static Checkpoint load(Path path) throws IOException {
+
         Objects.requireNonNull(path);
 
         try (RandomAccessFile in =
@@ -106,18 +110,21 @@ public final class ModelCheckpointIO {
             }
 
             int magic = in.readInt();
+
             if (magic != MAGIC) {
                 throw new IOException("Invalid checkpoint magic");
             }
 
             int version = in.readInt();
-            if (version != VERSION) {
+
+            if (version < 1 || version > VERSION) {
                 throw new IOException(
                         "Unsupported checkpoint version: " + version
                 );
             }
 
-            Metadata metadata = readMetadata(in);
+            Metadata metadata = readMetadata(in, version);
+
             AdamWOptimizer.Snapshot snapshot = readSnapshot(in);
 
             long payloadEnd = in.getFilePointer();
@@ -128,8 +135,11 @@ public final class ModelCheckpointIO {
                 );
             }
 
-            long expectedChecksum = Integer.toUnsignedLong(in.readInt());
-            long actualChecksum = calculateChecksum(in, payloadEnd);
+            long expectedChecksum =
+                    Integer.toUnsignedLong(in.readInt());
+
+            long actualChecksum =
+                    calculateChecksum(in, payloadEnd);
 
             if (expectedChecksum != actualChecksum) {
                 throw new IOException("Checkpoint CRC32 mismatch");
@@ -138,6 +148,7 @@ public final class ModelCheckpointIO {
             return new Checkpoint(metadata, snapshot);
 
         } catch (IllegalArgumentException e) {
+
             throw new IOException("Invalid checkpoint data", e);
         }
     }
@@ -169,13 +180,17 @@ public final class ModelCheckpointIO {
         out.writeDouble(metadata.maxGradientNorm());
         out.writeLong(metadata.shuffleSeed());
 
+        out.writeInt(metadata.trainingWorkerCount());
+        out.writeInt(metadata.batchSize());
+
         out.writeInt(metadata.epoch());
         out.writeInt(metadata.phase().id());
         out.writeLong(metadata.recordsProcessed());
     }
 
     private static Metadata readMetadata(
-            RandomAccessFile in
+            RandomAccessFile in,
+            int version
     ) throws IOException {
 
         String modelName = readString(in);
@@ -218,6 +233,31 @@ public final class ModelCheckpointIO {
         double maxGradientNorm = in.readDouble();
         long shuffleSeed = in.readLong();
 
+        int trainingWorkerCount;
+        int batchSize;
+
+        if (version >= 2) {
+
+            trainingWorkerCount = readCount(
+                    in,
+                    MAX_WORKER_COUNT,
+                    "training worker count"
+            );
+
+            batchSize = readCount(
+                    in,
+                    MAX_BATCH_SIZE,
+                    "batch size"
+            );
+
+        } else {
+
+            // Version 1には学習Worker設定がないためデフォルト値を使用
+            trainingWorkerCount = defaultTrainingWorkerCount();
+            batchSize = Math.max(16, trainingWorkerCount * 2);
+        }
+
+
         int epoch = in.readInt();
 
         DatasetPhase phase = DatasetPhase.fromId(in.readInt());
@@ -237,6 +277,8 @@ public final class ModelCheckpointIO {
                 learningRate,
                 maxGradientNorm,
                 shuffleSeed,
+                trainingWorkerCount,
+                batchSize,
                 epoch,
                 phase,
                 recordsProcessed
@@ -516,6 +558,8 @@ public final class ModelCheckpointIO {
             double learningRate,
             double maxGradientNorm,
             long shuffleSeed,
+            int trainingWorkerCount,
+            int batchSize,
             int epoch,
             DatasetPhase phase,
             long recordsProcessed
@@ -545,7 +589,11 @@ public final class ModelCheckpointIO {
                     || !Double.isFinite(maxGradientNorm)
                     || epoch < 0
                     || epoch > targetEpochs
-                    || recordsProcessed < 0) {
+                    || recordsProcessed < 0
+                    || trainingWorkerCount <= 0
+                    || trainingWorkerCount > MAX_WORKER_COUNT
+                    || batchSize <= 0
+                    || batchSize > MAX_BATCH_SIZE){
                 throw new IllegalArgumentException(
                         "Invalid checkpoint metadata"
                 );
@@ -603,5 +651,15 @@ public final class ModelCheckpointIO {
                     "Unknown dataset phase: " + id
             );
         }
+    }
+
+    private static int defaultTrainingWorkerCount() {
+        return Math.max(
+                1,
+                Math.min(
+                        Runtime.getRuntime().availableProcessors(),
+                        12
+                )
+        );
     }
 }

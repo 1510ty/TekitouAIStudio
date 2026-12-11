@@ -253,7 +253,8 @@ public final class ScalarBPELanguageModel {
                 || Double.compare(
                 metadata.maxGradientNorm(),
                 training.maxGradientNorm()) != 0
-                || metadata.shuffleSeed() != training.shuffleSeed()) {
+                || metadata.shuffleSeed() != training.shuffleSeed()
+                || metadata.batchSize() != training.batchSize()) {
 
             throw new IOException(
                     "Checkpoint configuration does not match"
@@ -283,8 +284,9 @@ public final class ScalarBPELanguageModel {
             TrainingDataset.Type type,
             int epoch,
             ModelCheckpointIO.DatasetPhase phase,
-            double learningRate,
-            double maxGradientNorm
+            double maxGradientNorm,
+            int workerCount,
+            int batchSize
     ) throws IOException {
 
         double weightedLoss = 0.0;
@@ -292,9 +294,13 @@ public final class ScalarBPELanguageModel {
 
         long recordsToSkip = trainingProgress.recordsProcessed();
 
-        try (TrainingDataset dataset = new TrainingDataset(pattern, type)) {
+        try (
+                TrainingDataset dataset = new TrainingDataset(pattern, type);
+                ParallelSequenceTrainer trainer =
+                        new ParallelSequenceTrainer(model, workerCount)
+        ) {
 
-            // 保存済みの位置まで読み飛ばす。
+            // 保存済みの位置まで読み飛ばす
             for (long i = 0; i < recordsToSkip; i++) {
 
                 if (stopRequested.getAndSet(false)) {
@@ -319,7 +325,7 @@ public final class ScalarBPELanguageModel {
 
             while (true) {
 
-                // 次のレコードを処理する前の中断確認
+                // バッチ開始前の中断確認
                 if (stopRequested.getAndSet(false)) {
 
                     saveTrainingCheckpoint(
@@ -334,39 +340,56 @@ public final class ScalarBPELanguageModel {
                     );
                 }
 
-                TrainingData data = dataset.readNext();
+                // Datasetから一定数だけ読み込む
+                List<EncodedSequence> batch =
+                        new ArrayList<>(batchSize);
 
-                if (data == null) {
+                while (batch.size() < batchSize) {
+
+                    TrainingData data = dataset.readNext();
+
+                    if (data == null) {
+                        break;
+                    }
+
+                    batch.add(
+                            encodeTrainingData(data)
+                    );
+                }
+
+                if (batch.isEmpty()) {
                     break;
                 }
 
-                EncodedSequence sequence = encodeTrainingData(data);
-                int count = countLossTargets(sequence);
+                // Sequence単位で並列学習し、バッチ単位でAdamWを更新
+                ParallelSequenceTrainer.BatchResult result =
+                        trainer.trainBatch(
+                                batch,
+                                getLearningRate(),
+                                maxGradientNorm
+                        );
 
-                if (count > 0) {
+                if (result.targetCount() > 0) {
+                    weightedLoss +=
+                            result.meanLoss() * result.targetCount();
 
-                    double loss = model.train(
-                            sequence,
-                            getLearningRate(),
-                            maxGradientNorm
+                    targetCount = Math.addExact(
+                            targetCount,
+                            result.targetCount()
                     );
-
-                    weightedLoss += loss * count;
-                    targetCount += count;
                 }
 
-                // 学習済みかどうかに関係なく、
-                // レコードを処理した時点で位置を進める。
+                // 学習対象の有無に関係なく、処理済みレコード数を更新
                 trainingProgress = new TrainingProgress(
                         epoch,
                         phase,
                         Math.addExact(
                                 trainingProgress.recordsProcessed(),
-                                1
+                                (long) batch.size()
                         )
                 );
 
-                // レコード完了境界で中断
+                // バッチ完了境界で中断
                 if (stopRequested.getAndSet(false)) {
 
                     saveTrainingCheckpoint(
@@ -425,6 +448,8 @@ public final class ScalarBPELanguageModel {
                 getLearningRate(),
                 training.maxGradientNorm(),
                 training.shuffleSeed(),
+                training.trainingWorkerCount(),
+                training.batchSize(),
                 trainingProgress.epoch(),
                 trainingProgress.phase(),
                 trainingProgress.recordsProcessed()
@@ -498,7 +523,6 @@ public final class ScalarBPELanguageModel {
             currentLearningRate = config.trainingConfig().learningRate();
         }
 
-        double learningRate = currentLearningRate;
         double maxGradientNorm = config.trainingConfig().maxGradientNorm();
 
         int completedEpochs = 0;
@@ -536,8 +560,9 @@ public final class ScalarBPELanguageModel {
                         TrainingDataset.Type.PRETRAINING,
                         epoch,
                         ModelCheckpointIO.DatasetPhase.PRETRAINING,
-                        learningRate,
-                        maxGradientNorm
+                        maxGradientNorm,
+                        config.trainingConfig().trainingWorkerCount(),
+                        config.trainingConfig().batchSize()
                 );
 
                 pretrainingStats = result.stats();
@@ -570,12 +595,13 @@ public final class ScalarBPELanguageModel {
                         config,
                         tokenizerPath,
                         checkpointPath,
-                        config.conversationDataPattern(),
-                        TrainingDataset.Type.CONVERSATION,
+                        config.pretrainingDataPattern(),
+                        TrainingDataset.Type.PRETRAINING,
                         epoch,
-                        ModelCheckpointIO.DatasetPhase.CONVERSATION,
-                        learningRate,
-                        maxGradientNorm
+                        ModelCheckpointIO.DatasetPhase.PRETRAINING,
+                        maxGradientNorm,
+                        config.trainingConfig().trainingWorkerCount(),
+                        config.trainingConfig().batchSize()
                 );
 
                 conversationStats = result.stats();

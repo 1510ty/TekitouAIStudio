@@ -34,6 +34,7 @@ public final class ScalarLanguageModel {
     private final int layerCount;
 
 
+
     public ScalarLanguageModel(
             int vocabularySize,
             ScalarBPEModelConfig config,
@@ -428,6 +429,7 @@ public final class ScalarLanguageModel {
         );
     }
 
+
     private double train(
             int[] inputTokenIds,
             int[] targetTokenIds,
@@ -435,12 +437,6 @@ public final class ScalarLanguageModel {
             double learningRate,
             double maxGradientNorm
     ) {
-        validateTrainingData(
-                inputTokenIds,
-                targetTokenIds,
-                targetLossMask
-        );
-
         if (!(learningRate > 0.0) || !Double.isFinite(learningRate)) {
             throw new IllegalArgumentException(
                     "learningRate must be finite and positive"
@@ -454,6 +450,61 @@ public final class ScalarLanguageModel {
             );
         }
 
+        SequenceGradients gradients = computeGradients(
+                inputTokenIds,
+                targetTokenIds,
+                targetLossMask
+        );
+
+        if (gradients.targetCount() == 0) {
+            return 0.0;
+        }
+
+        GradientAccumulator accumulator = newGradientAccumulator();
+
+        accumulator.add(gradients);
+
+        return accumulator.apply(
+                learningRate,
+                maxGradientNorm
+        );
+    }
+
+    /**
+     * Calculates gradients without modifying model parameters.
+     */
+    public SequenceGradients computeGradients(
+            EncodedSequence sequence
+    ) {
+        Objects.requireNonNull(sequence, "sequence");
+
+        int[] tokenIds = sequence.tokenIds();
+        boolean[] mask = sequence.lossMask();
+
+        if (tokenIds.length < 2) {
+            throw new IllegalArgumentException(
+                    "At least two tokens are required"
+            );
+        }
+
+        return computeGradients(
+                Arrays.copyOf(tokenIds, tokenIds.length - 1),
+                Arrays.copyOfRange(tokenIds, 1, tokenIds.length),
+                Arrays.copyOfRange(mask, 1, mask.length)
+        );
+    }
+
+    private SequenceGradients computeGradients(
+            int[] inputTokenIds,
+            int[] targetTokenIds,
+            boolean[] targetLossMask
+    ) {
+        validateTrainingData(
+                inputTokenIds,
+                targetTokenIds,
+                targetLossMask
+        );
+
         int sequenceLength = inputTokenIds.length;
 
         int supervisedTokenCount = countLossTargets(
@@ -462,7 +513,13 @@ public final class ScalarLanguageModel {
         );
 
         if (supervisedTokenCount == 0) {
-            return 0.0;
+            return new SequenceGradients(
+                    this,
+                    0.0,
+                    0,
+                    null,
+                    null
+            );
         }
 
         ForwardPass pass = forwardForTraining(inputTokenIds);
@@ -481,9 +538,9 @@ public final class ScalarLanguageModel {
         double[] outputBiasGradients =
                 new double[vocabularySize];
 
-        // Softmax + Cross Entropy backward
         double inverseTokenCount = 1.0 / supervisedTokenCount;
 
+        // Softmax + Cross Entropy backward
         for (int t = 0; t < sequenceLength; t++) {
 
             if (targetLossMask != null && !targetLossMask[t]) {
@@ -500,7 +557,10 @@ public final class ScalarLanguageModel {
 
             probabilities[target] -= 1.0;
 
-            for (int vocabId = 0; vocabId < vocabularySize; vocabId++) {
+            for (int vocabId = 0;
+                 vocabId < vocabularySize;
+                 vocabId++) {
+
                 double gradient =
                         probabilities[vocabId] * inverseTokenCount;
 
@@ -513,8 +573,11 @@ public final class ScalarLanguageModel {
                 double[] weightGradient =
                         outputWeightGradients[vocabId];
 
-                double[] hiddenGradient = hiddenGradients[t];
-                double[] outputWeight = outputWeights[vocabId];
+                double[] hiddenGradient =
+                        hiddenGradients[t];
+
+                double[] outputWeight =
+                        outputWeights[vocabId];
 
                 for (int j = 0; j < hiddenSize; j++) {
                     weightGradient[j] += gradient * hidden[t][j];
@@ -525,7 +588,7 @@ public final class ScalarLanguageModel {
 
         loss *= inverseTokenCount;
 
-        // Backpropagation through all sLSTM layers
+        // BPTT
         HybridModel.Gradients recurrentGradients =
                 recurrent.backward(
                         pass.recurrentPass,
@@ -540,42 +603,27 @@ public final class ScalarLanguageModel {
                 new double[vocabularySize][embeddingSize];
 
         for (int t = 0; t < sequenceLength; t++) {
-            double[] destination = embeddingGradients[inputTokenIds[t]];
-            double[] source = embeddingInputGradients[t];
+
+            double[] destination =
+                    embeddingGradients[inputTokenIds[t]];
+
+            double[] source =
+                    embeddingInputGradients[t];
 
             for (int j = 0; j < embeddingSize; j++) {
                 destination[j] += source[j];
             }
         }
 
-        // Global gradient clipping
-        double recurrentNorm = recurrentGradients.gradientNorm();
-
-        double squaredNorm = recurrentNorm * recurrentNorm;
-        squaredNorm += squaredNorm(outputWeightGradients);
-        squaredNorm += squaredNorm(outputBiasGradients);
-        squaredNorm += squaredNorm(embeddingGradients);
-
-        double gradientNorm = Math.sqrt(squaredNorm);
-
-        if (!Double.isFinite(gradientNorm)) {
-            throw new IllegalStateException(
-                    "Gradient norm is not finite"
-            );
-        }
-
-        double scale = gradientNorm > maxGradientNorm
-                ? maxGradientNorm / gradientNorm
-                : 1.0;
-
         // Collect all weight gradients
         double[][][] recurrentWeightGradients =
                 recurrentGradients.getWeightGradients();
 
-        double[][][] allWeightGradients = Arrays.copyOf(
-                recurrentWeightGradients,
-                recurrentWeightGradients.length + 2
-        );
+        double[][][] allWeightGradients =
+                Arrays.copyOf(
+                        recurrentWeightGradients,
+                        recurrentWeightGradients.length + 2
+                );
 
         allWeightGradients[recurrentWeightGradients.length] =
                 outputWeightGradients;
@@ -587,23 +635,97 @@ public final class ScalarLanguageModel {
         double[][] recurrentBiasGradients =
                 recurrentGradients.getBiasGradients();
 
-        double[][] allBiasGradients = Arrays.copyOf(
-                recurrentBiasGradients,
-                recurrentBiasGradients.length + 1
-        );
+        double[][] allBiasGradients =
+                Arrays.copyOf(
+                        recurrentBiasGradients,
+                        recurrentBiasGradients.length + 1
+                );
 
         allBiasGradients[recurrentBiasGradients.length] =
                 outputBiasGradients;
 
-        // AdamW update
-        optimizer.update(
+        return new SequenceGradients(
+                this,
+                loss,
+                supervisedTokenCount,
                 allWeightGradients,
-                allBiasGradients,
-                learningRate,
-                scale
+                allBiasGradients
         );
+    }
 
-        return loss;
+    public GradientAccumulator newGradientAccumulator() {
+        return new GradientAccumulator(this);
+    }
+
+    private double[][][] getAllParameterMatrices() {
+
+        double[][][] recurrentMatrices =
+                recurrent.getParameterMatrices();
+
+        double[][][] result =
+                Arrays.copyOf(
+                        recurrentMatrices,
+                        recurrentMatrices.length + 2
+                );
+
+        result[recurrentMatrices.length] = outputWeights;
+        result[recurrentMatrices.length + 1] = embedding;
+
+        return result;
+    }
+
+    private static double[][][] zeroLike(double[][][] source) {
+
+        double[][][] result = new double[source.length][][];
+
+        for (int g = 0; g < source.length; g++) {
+
+            result[g] = new double[source[g].length][];
+
+            for (int i = 0; i < source[g].length; i++) {
+                result[g][i] = new double[source[g][i].length];
+            }
+        }
+
+        return result;
+    }
+
+    private static double[][] zeroLike(double[][] source) {
+
+        double[][] result = new double[source.length][];
+
+        for (int i = 0; i < source.length; i++) {
+            result[i] = new double[source[i].length];
+        }
+
+        return result;
+    }
+
+    private static double squaredNorm(double[][][] values) {
+
+        double sum = 0.0;
+
+        for (double[][] matrix : values) {
+            sum += squaredNorm(matrix);
+        }
+
+        return sum;
+    }
+
+    private double[][] getAllParameterVectors() {
+
+        double[][] recurrentVectors =
+                recurrent.getParameterVectors();
+
+        double[][] result =
+                Arrays.copyOf(
+                        recurrentVectors,
+                        recurrentVectors.length + 1
+                );
+
+        result[recurrentVectors.length] = outputBias;
+
+        return result;
     }
 
     public int getVocabularySize() {
@@ -853,6 +975,275 @@ public final class ScalarLanguageModel {
             sum += value * value;
         }
         return sum;
+    }
+
+    /**
+     * Gradients produced by one independent sequence.
+     *
+     * Gradients are averaged over that sequence's supervised tokens.
+     * No model parameters are modified.
+     */
+    public static final class SequenceGradients {
+
+        private final ScalarLanguageModel owner;
+
+        private final double loss;
+        private final int targetCount;
+
+        private final double[][][] weightGradients;
+        private final double[][] biasGradients;
+
+        private SequenceGradients(
+                ScalarLanguageModel owner,
+                double loss,
+                int targetCount,
+                double[][][] weightGradients,
+                double[][] biasGradients
+        ) {
+            this.owner = owner;
+            this.loss = loss;
+            this.targetCount = targetCount;
+            this.weightGradients = weightGradients;
+            this.biasGradients = biasGradients;
+        }
+
+        public double loss() {
+            return loss;
+        }
+
+        public int targetCount() {
+            return targetCount;
+        }
+    }
+
+    /**
+     * Aggregates sequence gradients using target-token weighting.
+     *
+     * Intended to be updated by one aggregation thread after Workers finish.
+     */
+    public static final class GradientAccumulator {
+
+        private final ScalarLanguageModel owner;
+
+        private final double[][][] weightGradients;
+        private final double[][] biasGradients;
+
+        private double weightedLoss;
+        private long targetCount;
+        private int sequenceCount;
+
+        private boolean applied;
+
+        private GradientAccumulator(ScalarLanguageModel owner) {
+
+            this.owner = owner;
+
+            weightGradients = zeroLike(
+                    owner.getAllParameterMatrices()
+            );
+
+            biasGradients = zeroLike(
+                    owner.getAllParameterVectors()
+            );
+        }
+
+        public void add(SequenceGradients gradients) {
+
+            Objects.requireNonNull(gradients, "gradients");
+
+            if (applied) {
+                throw new IllegalStateException(
+                        "Gradient accumulator has already been applied"
+                );
+            }
+
+            if (gradients.owner != owner) {
+                throw new IllegalArgumentException(
+                        "Gradients belong to another model"
+                );
+            }
+
+            if (gradients.targetCount == 0) {
+                return;
+            }
+
+            long nextTargetCount = Math.addExact(
+                    targetCount,
+                    gradients.targetCount
+            );
+
+            double weight = gradients.targetCount;
+
+            for (int g = 0; g < weightGradients.length; g++) {
+                for (int i = 0; i < weightGradients[g].length; i++) {
+                    for (int j = 0; j < weightGradients[g][i].length; j++) {
+
+                        weightGradients[g][i][j] +=
+                                gradients.weightGradients[g][i][j] * weight;
+                    }
+                }
+            }
+
+            for (int g = 0; g < biasGradients.length; g++) {
+                for (int i = 0; i < biasGradients[g].length; i++) {
+
+                    biasGradients[g][i] +=
+                            gradients.biasGradients[g][i] * weight;
+                }
+            }
+
+            weightedLoss += gradients.loss * weight;
+            targetCount = nextTargetCount;
+            sequenceCount++;
+        }
+
+        /**
+         * Averages gradients, performs global clipping,
+         * and executes exactly one AdamW update.
+         *
+         * @return token-weighted mean loss
+         */
+        public double apply(
+                double learningRate,
+                double maxGradientNorm
+        ) {
+
+            if (applied) {
+                throw new IllegalStateException(
+                        "Gradient accumulator has already been applied"
+                );
+            }
+
+            if (targetCount == 0) {
+                throw new IllegalStateException(
+                        "No supervised tokens were accumulated"
+                );
+            }
+
+            if (!(learningRate > 0.0)
+                    || !Double.isFinite(learningRate)) {
+                throw new IllegalArgumentException(
+                        "Invalid learning rate"
+                );
+            }
+
+            if (!(maxGradientNorm > 0.0)
+                    || !Double.isFinite(maxGradientNorm)) {
+                throw new IllegalArgumentException(
+                        "Invalid maximum gradient norm"
+                );
+            }
+
+            double inverseTokenCount = 1.0 / targetCount;
+
+            // Token-weighted average
+            for (double[][] matrix : weightGradients) {
+                for (double[] row : matrix) {
+                    for (int j = 0; j < row.length; j++) {
+                        row[j] *= inverseTokenCount;
+                    }
+                }
+            }
+
+            for (double[] vector : biasGradients) {
+                for (int i = 0; i < vector.length; i++) {
+                    vector[i] *= inverseTokenCount;
+                }
+            }
+
+            // Global gradient clipping
+            double squaredNorm =
+                    ScalarLanguageModel.squaredNorm(weightGradients)
+                            + ScalarLanguageModel.squaredNorm(biasGradients);
+
+            double gradientNorm = Math.sqrt(squaredNorm);
+
+            if (!Double.isFinite(gradientNorm)) {
+                throw new IllegalStateException(
+                        "Gradient norm is not finite"
+                );
+            }
+
+            double gradientScale =
+                    gradientNorm > maxGradientNorm
+                            ? maxGradientNorm / gradientNorm
+                            : 1.0;
+
+            // One optimizer update for the entire batch.
+            owner.optimizer.update(
+                    weightGradients,
+                    biasGradients,
+                    learningRate,
+                    gradientScale
+            );
+
+            applied = true;
+
+            return weightedLoss / targetCount;
+        }
+
+        public long targetCount() {
+            return targetCount;
+        }
+
+        public int sequenceCount() {
+            return sequenceCount;
+        }
+
+        public double weightedLoss() {
+            return weightedLoss;
+        }
+
+        public void merge(GradientAccumulator other) {
+            Objects.requireNonNull(other, "other");
+
+            if (other == this) {
+                throw new IllegalArgumentException(
+                        "Cannot merge an accumulator into itself"
+                );
+            }
+
+            if (applied || other.applied) {
+                throw new IllegalStateException(
+                        "Cannot merge an applied accumulator"
+                );
+            }
+
+            if (other.owner != owner) {
+                throw new IllegalArgumentException(
+                        "Accumulators belong to different models"
+                );
+            }
+
+            long mergedTargetCount = Math.addExact(
+                    targetCount,
+                    other.targetCount
+            );
+
+            int mergedSequenceCount = Math.addExact(
+                    sequenceCount,
+                    other.sequenceCount
+            );
+
+            for (int g = 0; g < weightGradients.length; g++) {
+                for (int i = 0; i < weightGradients[g].length; i++) {
+                    for (int j = 0; j < weightGradients[g][i].length; j++) {
+                        weightGradients[g][i][j] +=
+                                other.weightGradients[g][i][j];
+                    }
+                }
+            }
+
+            for (int g = 0; g < biasGradients.length; g++) {
+                for (int i = 0; i < biasGradients[g].length; i++) {
+                    biasGradients[g][i] += other.biasGradients[g][i];
+                }
+            }
+
+            weightedLoss += other.weightedLoss;
+            targetCount = mergedTargetCount;
+            sequenceCount = mergedSequenceCount;
+        }
     }
 
     private record ForwardPass(
